@@ -32,6 +32,7 @@
 #include "esp_timer.h"
 #include "esp_rom_sys.h"
 #include "driver/gpio.h"
+#include "driver/uart.h"
 
 #include "miniz.h"
 
@@ -999,6 +1000,154 @@ static esp_err_t handle_fpga_recover(httpd_req_t *req)
 }
 
 /* =========================================================================
+ * POST /nes-rom — receive raw .nes ROM file; stream directly to FPGA via
+ * UART using the nes.py packet protocol (address 0x35 reset + 0x37 data).
+ *
+ * Protocol (matches nes.py / loader/util.cpp formatPacket exactly):
+ *   Each packet: [-cksum, address, n&0xFF, data[0..n-1]]
+ *   cksum = (address + n + sum(data)) & 0xFF
+ *   Reset:  two 1-byte packets to 0x35 (value=1 then value=0)
+ *   Data:   N-byte chunks to 0x37, up to 256 bytes each
+ *
+ * UART wiring (retrocade.cst / schematic):
+ *   ESP32 GPIO43 (TX) -> FPGA E14 (UART_RXD)
+ *   ESP32 GPIO44 (RX) <- FPGA C9  (UART_TXD)
+ *
+ * Usage:
+ *   curl -X POST http://<device-ip>:3232/nes-rom --data-binary @game.nes
+ * ========================================================================= */
+
+#define NES_UART_NUM        UART_NUM_1
+#define NES_UART_TX_GPIO    43      /* ESP32-S3 SuperMini TX pad -> FPGA E14 */
+#define NES_UART_RX_GPIO    44      /* ESP32-S3 SuperMini RX pad <- FPGA C9  */
+#define NES_UART_BAUD       921600
+#define ROMSTREAM_MAX_SIZE  (4 * 1024 * 1024)  /* 4 MB max */
+
+/* Format one UART packet matching nes.py formatPacket() / loader/util.cpp.
+ * n must be 1..256.  When n==256 the wire byte is 0x00 (n & 0xFF).
+ * out must have room for 3 + n bytes.  Returns total packet length. */
+static int nes_uart_format_packet(uint8_t *out, uint8_t address,
+                                  const uint8_t *data, int n)
+{
+    uint8_t sum = 0;
+    for (int i = 0; i < n; i++) sum += data[i];
+    uint8_t cksum = (uint8_t)((address + n + sum) & 0xFF);
+    out[0] = (uint8_t)((-cksum) & 0xFF);
+    out[1] = address;
+    out[2] = (uint8_t)(n & 0xFF);   /* 256 -> 0x00, matching nes.py */
+    memcpy(out + 3, data, n);
+    return 3 + n;
+}
+
+static esp_err_t handle_nes_rom(httpd_req_t *req)
+{
+    int content_len = req->content_len;
+    if (content_len <= 0) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
+                            "Content-Length required — send a raw .nes file");
+        return ESP_FAIL;
+    }
+    if (content_len > ROMSTREAM_MAX_SIZE) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "ROM too large (max 4 MB)");
+        return ESP_FAIL;
+    }
+
+    ESP_LOGI(TAG, "NES-ROM: streaming %d bytes to FPGA via UART @ %d baud",
+             content_len, NES_UART_BAUD);
+
+    /* Install UART driver for the ROM transfer, then release it when done.
+     * Using UART1 mapped to the ESP32 TX/RX pads (GPIO43/44) so we don't
+     * disturb the USB-CDC debug console on UART0. */
+    const uart_config_t uart_cfg = {
+        .baud_rate  = NES_UART_BAUD,
+        .data_bits  = UART_DATA_8_BITS,
+        .parity     = UART_PARITY_DISABLE,
+        .stop_bits  = UART_STOP_BITS_1,
+        .flow_ctrl  = UART_HW_FLOWCTRL_DISABLE,
+    };
+    uart_driver_install(NES_UART_NUM, 256, 0, 0, NULL, 0);
+    uart_param_config(NES_UART_NUM, &uart_cfg);
+    uart_set_pin(NES_UART_NUM, NES_UART_TX_GPIO, NES_UART_RX_GPIO,
+                 UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
+
+    uint8_t pkt[259];   /* 3 header + 256 max data */
+    int pkt_len;
+
+    /* Pulse loader_reset: write 1 then 0 to address 0x35, exactly as nes.py */
+    const uint8_t rst1[] = {0x01};
+    const uint8_t rst0[] = {0x00};
+    pkt_len = nes_uart_format_packet(pkt, 0x35, rst1, 1);
+    uart_write_bytes(NES_UART_NUM, pkt, pkt_len);
+    pkt_len = nes_uart_format_packet(pkt, 0x35, rst0, 1);
+    uart_write_bytes(NES_UART_NUM, pkt, pkt_len);
+
+    /* Delay after reset — UART baud rate gives natural spacing between
+     * packets but an explicit gap ensures GameLoader has settled before
+     * the first header byte arrives, matching nes.py behaviour. */
+    vTaskDelay(pdMS_TO_TICKS(100));
+
+    /* Stream ROM body as 0x37 packets, up to 256 bytes each, accumulating
+     * HTTP chunks into a 256-byte staging buffer before emitting. */
+    uint8_t http_buf[512];
+    uint8_t chunk[256];
+    int chunk_fill = 0;
+    int remaining  = content_len;
+    bool ines_checked = false;
+    bool error = false;
+
+    while (remaining > 0 && !error) {
+        int to_recv = remaining < (int)sizeof(http_buf) ? remaining : (int)sizeof(http_buf);
+        int recvd = httpd_req_recv(req, (char *)http_buf, to_recv);
+        if (recvd == HTTPD_SOCK_ERR_TIMEOUT) continue;
+        if (recvd <= 0) {
+            ESP_LOGE(TAG, "NES-ROM: recv error %d (%d bytes left)", recvd, remaining);
+            error = true;
+            break;
+        }
+        if (!ines_checked && recvd >= 4) {
+            if (memcmp(http_buf, "NES\x1a", 4) != 0)
+                ESP_LOGW(TAG, "NES-ROM: missing iNES magic — streaming anyway");
+            ines_checked = true;
+        }
+        /* Accumulate into 256-byte chunks and emit a UART packet when full */
+        int src = 0;
+        while (src < recvd) {
+            int space = 256 - chunk_fill;
+            int copy  = (recvd - src) < space ? (recvd - src) : space;
+            memcpy(chunk + chunk_fill, http_buf + src, copy);
+            chunk_fill += copy;
+            src        += copy;
+            if (chunk_fill == 256) {
+                pkt_len = nes_uart_format_packet(pkt, 0x37, chunk, 256);
+                uart_write_bytes(NES_UART_NUM, pkt, pkt_len);
+                chunk_fill = 0;
+            }
+        }
+        remaining -= recvd;
+    }
+
+    /* Flush any partial final chunk */
+    if (!error && chunk_fill > 0) {
+        pkt_len = nes_uart_format_packet(pkt, 0x37, chunk, chunk_fill);
+        uart_write_bytes(NES_UART_NUM, pkt, pkt_len);
+    }
+
+    /* Wait for TX FIFO to drain before releasing the driver */
+    uart_wait_tx_done(NES_UART_NUM, pdMS_TO_TICKS(5000));
+    uart_driver_delete(NES_UART_NUM);
+
+    if (error) {
+        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Receive error");
+        return ESP_FAIL;
+    }
+
+    ESP_LOGI(TAG, "NES-ROM: stream complete");
+    httpd_resp_set_type(req, "text/plain");
+    httpd_resp_sendstr(req, "NES ROM loaded\r\n");
+    return ESP_OK;
+}
+
+/* =========================================================================
  * Public API
  * ========================================================================= */
 
@@ -1010,7 +1159,7 @@ void ota_server_start(void)
 
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.server_port      = CONFIG_OTA_PORT;
-    cfg.max_uri_handlers = 6;  /* status, ESP32 update, FPGA flash update, FPGA JTAG update, FPGA recover, flash-write */
+    cfg.max_uri_handlers = 7;  /* status, ESP32 update, FPGA flash update, FPGA JTAG update, FPGA recover, flash-write, nes-rom */
     cfg.stack_size       = 8192;
     cfg.recv_wait_timeout = 15;   /* 15 s per recv — long stalls indicate a dead TCP connection,
                                      not a slow client.  Don't hang forever and leave flash half-erased. */
@@ -1064,6 +1213,13 @@ void ota_server_start(void)
     };
     httpd_register_uri_handler(server, &flash_write_uri);
 
+    static const httpd_uri_t nes_rom_uri = {
+        .uri     = "/nes-rom",
+        .method  = HTTP_POST,
+        .handler = handle_nes_rom,
+    };
+    httpd_register_uri_handler(server, &nes_rom_uri);
+
     ESP_LOGI(TAG, "OTA server ready on port %d", CONFIG_OTA_PORT);
     ESP_LOGI(TAG, "  Status         : curl http://<device-ip>:%d/", CONFIG_OTA_PORT);
     ESP_LOGI(TAG, "  ESP32 upload   : curl -X POST http://<device-ip>:%d/update --data-binary @build/fpga_companion.bin",
@@ -1075,6 +1231,8 @@ void ota_server_start(void)
     ESP_LOGI(TAG, "  FPGA recovery  : curl -X POST http://<device-ip>:%d/fpga-recover",
              CONFIG_OTA_PORT);
     ESP_LOGI(TAG, "  ROM flash write : curl -X POST \"http://<device-ip>:%d/flash-write?addr=0x200000\" --data-binary @2dosa_c.bin",
+             CONFIG_OTA_PORT);
+    ESP_LOGI(TAG, "  NES ROM stream  : curl -X POST http://<device-ip>:%d/nes-rom --data-binary @game.nes",
              CONFIG_OTA_PORT);
 }
 

@@ -461,7 +461,7 @@ void mcu_hw_spi_init(void) {
   spi_bus_initialize(SPI_HOST_ID, &buscfg, SPI_DMA_CH_AUTO);
 
   spi_device_interface_config_t devcfg = {
-     .clock_speed_hz = 10 * 1000 * 1000,      // 10 MHz (reduced for SPI timing diagnostics)
+     .clock_speed_hz = 400 * 1000,             // 400 kHz (slowed to match UART loading rate)
      .mode = 1,                               // SPI mode 1
      .spics_io_num = -1,
      .command_bits = 0,                       // no command, address or dummy bits since we
@@ -629,6 +629,11 @@ unsigned char mcu_hw_spi_tx_u08(unsigned char b) {
   
   // debugf("SPI(%d)", b);
   return retval;
+}
+
+void mcu_hw_spi_tx_buf(const unsigned char *data, size_t len) {
+  for (size_t i = 0; i < len; i++)
+    mcu_hw_spi_tx_u08(data[i]);
 }
 
 void mcu_hw_fpga_reset(void) {
