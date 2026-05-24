@@ -461,7 +461,7 @@ void mcu_hw_spi_init(void) {
   spi_bus_initialize(SPI_HOST_ID, &buscfg, SPI_DMA_CH_AUTO);
 
   spi_device_interface_config_t devcfg = {
-     .clock_speed_hz = 400 * 1000,             // 400 kHz (slowed to match UART loading rate)
+     .clock_speed_hz = 10 * 1000 * 1000,       // 10 MHz
      .mode = 1,                               // SPI mode 1
      .spics_io_num = -1,
      .command_bits = 0,                       // no command, address or dummy bits since we

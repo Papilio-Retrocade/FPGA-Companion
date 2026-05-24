@@ -8,6 +8,88 @@
 #include "sdc.h"
 #include "debug.h"
 
+#ifdef ESP_PLATFORM
+#include <string.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/task.h>
+#include "driver/uart.h"
+
+#define NES_UART_NUM      UART_NUM_1
+#define NES_UART_TX_GPIO  43      /* ESP32-S3 SuperMini TX pad -> FPGA E14 */
+#define NES_UART_RX_GPIO  44      /* ESP32-S3 SuperMini RX pad <- FPGA C9  */
+#define NES_UART_BAUD     921600
+
+/* Format one UART packet matching nes.py formatPacket().
+ * n must be 1..256 (256 encodes as 0x00 on the wire).
+ * out must hold at least n+3 bytes. Returns total packet length. */
+static int nes_uart_format_packet(uint8_t *out, uint8_t address,
+                                  const uint8_t *data, int n)
+{
+    uint8_t sum = 0;
+    for (int i = 0; i < n; i++) sum += data[i];
+    uint8_t cksum = (uint8_t)((address + n + sum) & 0xFF);
+    out[0] = (uint8_t)((-cksum) & 0xFF);
+    out[1] = address;
+    out[2] = (uint8_t)(n & 0xFF);
+    memcpy(out + 3, data, n);
+    return 3 + n;
+}
+
+int core_nes_stream_rom(FIL *f, unsigned long file_size)
+{
+    debugf("NES: streaming %lu bytes to FPGA via UART @ %d baud",
+           file_size, NES_UART_BAUD);
+
+    const uart_config_t uart_cfg = {
+        .baud_rate = NES_UART_BAUD,
+        .data_bits = UART_DATA_8_BITS,
+        .parity    = UART_PARITY_DISABLE,
+        .stop_bits = UART_STOP_BITS_1,
+        .flow_ctrl = UART_HW_FLOWCTRL_DISABLE,
+    };
+    uart_driver_install(NES_UART_NUM, 256, 0, 0, NULL, 0);
+    uart_param_config(NES_UART_NUM, &uart_cfg);
+    uart_set_pin(NES_UART_NUM, NES_UART_TX_GPIO, NES_UART_RX_GPIO,
+                 UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
+
+    uint8_t pkt[259];   /* 3 header + 256 max data */
+    int pkt_len;
+
+    /* Reset: 0x35 <- 0x01, then 0x35 <- 0x00 (same as nes.py) */
+    const uint8_t rst1[] = {0x01};
+    const uint8_t rst0[] = {0x00};
+    pkt_len = nes_uart_format_packet(pkt, 0x35, rst1, 1);
+    uart_write_bytes(NES_UART_NUM, pkt, pkt_len);
+    pkt_len = nes_uart_format_packet(pkt, 0x35, rst0, 1);
+    uart_write_bytes(NES_UART_NUM, pkt, pkt_len);
+
+    vTaskDelay(pdMS_TO_TICKS(100));
+
+    /* Stream ROM data in up to 256-byte chunks to address 0x37 */
+    uint8_t chunk[256];
+    unsigned long remaining = file_size;
+    unsigned int cnt;
+
+    while (remaining > 0) {
+        unsigned int to_read = remaining < 256 ? (unsigned int)remaining : 256;
+        if (f_read(f, chunk, to_read, &cnt) != FR_OK || cnt == 0) {
+            debugf("NES: file read error (%lu bytes left)", remaining);
+            uart_driver_delete(NES_UART_NUM);
+            return -1;
+        }
+        pkt_len = nes_uart_format_packet(pkt, 0x37, chunk, (int)cnt);
+        uart_write_bytes(NES_UART_NUM, pkt, pkt_len);
+        remaining -= cnt;
+    }
+
+    uart_wait_tx_done(NES_UART_NUM, pdMS_TO_TICKS(5000));
+    uart_driver_delete(NES_UART_NUM);
+
+    debugf("NES: stream complete");
+    return 0;
+}
+#endif /* ESP_PLATFORM */
+
 const char * core_nes_default_images[] = {
   NULL  // no default cartridge
 };

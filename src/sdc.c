@@ -28,6 +28,9 @@
 #include "debug.h"
 #include "config.h"
 #include "mcu_hw.h"
+#include "core_nes.h"
+#include "core_nes.h"
+#include "sysctrl.h"
 
 static SemaphoreHandle_t sdc_sem;
 
@@ -557,9 +560,20 @@ int sdc_image_open(int drive, char *name) {
     lba_offset[drive] = 0;
   }
 
-  // image has successfully been opened, so report image size to core
+  // image has successfully been opened, so report image size to core.
+  // NES ROMs are streamed directly to the FPGA over UART rather than
+  // being served sector-by-sector from the SD card.
+#ifdef ESP_PLATFORM
+  if (core_id == CORE_ID_NES) {
+    /* Seek past any 512-byte copier header before streaming */
+    if (lba_offset[drive])
+      f_lseek(&fil[drive], 512);
+    core_nes_stream_rom(&fil[drive], obj_size);
+    return 0;
+  }
+#endif
   sdc_image_inserted(drive, obj_size, ext);
-  
+
   return 0;
 }
 
