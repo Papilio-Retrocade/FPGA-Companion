@@ -16,9 +16,9 @@ extern menu_legacy_variable_t core_nes_variables[];
 
 #ifdef ESP_PLATFORM
 #include <ff.h>
-/* Stream a NES ROM from an open FatFS file to the FPGA over UART using
- * the nes.py packet protocol. Sends the reset sequence, streams all bytes
- * as 0x37 packets, then tears down the UART driver.
+/* Stream a NES ROM from an open FatFS file to the FPGA via SPI target 4
+ * (SROM_FSM in iosys_retrocade.v).  Single CS-low transaction:
+ * [target=4, 0x01, size_b3..b0, data...].
  * Returns 0 on success, -1 on read error. */
 int core_nes_stream_rom(FIL *f, unsigned long file_size);
 #endif

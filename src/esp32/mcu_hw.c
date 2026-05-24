@@ -632,8 +632,19 @@ unsigned char mcu_hw_spi_tx_u08(unsigned char b) {
 }
 
 void mcu_hw_spi_tx_buf(const unsigned char *data, size_t len) {
-  for (size_t i = 0; i < len; i++)
-    mcu_hw_spi_tx_u08(data[i]);
+  /* Use 64-byte polling_transmit calls for throughput (vs 1 call/byte). */
+  const size_t CHUNK = 64;
+  size_t offset = 0;
+  while (offset < len) {
+    size_t chunk = (len - offset < CHUNK) ? (len - offset) : CHUNK;
+    spi_transaction_t trans = {
+      .length    = chunk * 8,
+      .tx_buffer = data + offset,
+    };
+    if (spi_device_polling_transmit(spi, &trans) != ESP_OK)
+      debugf("SPI tx_buf failed at offset %u", (unsigned)offset);
+    offset += chunk;
+  }
 }
 
 void mcu_hw_fpga_reset(void) {
