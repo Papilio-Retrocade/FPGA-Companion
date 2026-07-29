@@ -565,9 +565,9 @@ int sdc_image_open(int drive, char *name) {
   // being served sector-by-sector from the SD card.
 #ifdef ESP_PLATFORM
   if (core_id == CORE_ID_NES) {
-    /* Seek past any 512-byte copier header before streaming */
-    if (lba_offset[drive])
-      f_lseek(&fil[drive], 512);
+    /* Seek to start (or past any 512-byte copier header) before streaming.
+     * f_lseek(CREATE_LINKMAP) above leaves the file pointer at end-of-file. */
+    f_lseek(&fil[drive], lba_offset[drive] ? 512 : 0);
     core_nes_stream_rom(&fil[drive], obj_size);
     return 0;
   }
