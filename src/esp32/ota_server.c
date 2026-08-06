@@ -1214,6 +1214,10 @@ static esp_err_t handle_rom_load(httpd_req_t *req)
             inserted = true;
         } else {
             ESP_LOGE(TAG, "sdc_image_open failed for %s", path);
+            /* TEMP DEBUG: dump what FatFs's own directory scan currently
+             * sees in ROM_LOAD_DIR, to check for a truncated/corrupted
+             * directory listing (see fix/rom-load-c64-mount-crash devlog). */
+            sdc_readdir(ROM_LOAD_DRIVE, NULL, "d64");
         }
     } else if (do_insert && osd_open) {
         ESP_LOGW(TAG, "OSD is open -- file saved but skipping hot-insert to avoid a race");
