@@ -11,6 +11,9 @@
 
 #include <string.h>  // for memcpy
 
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"  // for vTaskDelay in hid_type_string()
+
 // keep a map of joysticks to be able to report
 // them individually
 static uint8_t joystick_map = 0;
@@ -34,6 +37,55 @@ static void kbd_tx(uint8_t byte) {
   mcu_hw_spi_tx_u08(SPI_HID_KEYBOARD);
   mcu_hw_spi_tx_u08(byte);
   mcu_hw_spi_end();
+}
+
+// Map an ASCII character to a USB HID keyboard usage code + whether left
+// shift is needed to produce it. Only covers what's needed to auto-type
+// BASIC commands (letters, digits, space/return, and a handful of symbols).
+static bool ascii_to_hid(char c, uint8_t *code, bool *shift) {
+  *shift = false;
+  if(c >= 'a' && c <= 'z') c -= ('a' - 'A');  // fold to upper; C64 unshifted = uppercase
+  if(c >= 'A' && c <= 'Z') { *code = 0x04 + (c - 'A'); return true; }
+  if(c >= '1' && c <= '9') { *code = 0x1E + (c - '1'); return true; }
+  if(c == '0')             { *code = 0x27; return true; }
+  switch(c) {
+    case '\r': case '\n': *code = 0x28; return true;                 // return/enter
+    case ' ':              *code = 0x2C; return true;                 // space
+    case ',':              *code = 0x36; return true;                 // comma
+    case '.':               *code = 0x37; return true;                // period
+    case '/':               *code = 0x38; return true;                // slash
+    case '-':               *code = 0x2D; return true;                // minus
+    case '=':               *code = 0x2E; return true;                // equals
+    case ';':               *code = 0x33; return true;                // semicolon
+    case '"':  *code = 0x34; *shift = true; return true;              // quote (shift+')
+    case '*':  *code = 0x25; *shift = true; return true;               // asterisk (shift+8)
+    case ':':  *code = 0x33; *shift = true; return true;               // colon (shift+;)
+  }
+  return false;
+}
+
+// Hold/gap timings tuned for the FPGA keyboard-matrix scan rate: fast enough
+// not to noticeably delay a short autotype string, slow enough for each
+// discrete press/release to reliably register.
+#define AUTOTYPE_KEY_HOLD_MS 30
+#define AUTOTYPE_KEY_GAP_MS  30
+
+void hid_type_string(const char *str) {
+  for(const char *p = str; *p; p++) {
+    uint8_t code;
+    bool shift;
+    if(!ascii_to_hid(*p, &code, &shift)) continue;  // skip unmapped characters
+
+    uint8_t mapped = core_map_key(code);
+    if(!mapped) continue;  // current core has no mapping for this key
+
+    if(shift) kbd_tx(core_map_modifier_key(1));  // left shift down
+    kbd_tx(mapped);
+    vTaskDelay(pdMS_TO_TICKS(AUTOTYPE_KEY_HOLD_MS));
+    kbd_tx(0x80 | mapped);
+    if(shift) kbd_tx(0x80 | core_map_modifier_key(1));  // left shift up
+    vTaskDelay(pdMS_TO_TICKS(AUTOTYPE_KEY_GAP_MS));
+  }
 }
 
 // the c64 core can use the numerical pad on the keyboard to

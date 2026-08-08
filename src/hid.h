@@ -39,4 +39,9 @@ void hid_handle_event(void);
 uint8_t hid_allocate_joystick(void);
 void hid_release_joystick(uint8_t idx);
 
+// Synthesize keypresses for a plain-ASCII string over the same SPI keyboard
+// path a real USB/BLE keyboard uses -- lets firmware auto-type commands (e.g.
+// a C64 LOAD/RUN sequence) without any physical keyboard involved.
+void hid_type_string(const char *str);
+
 #endif // HID_H

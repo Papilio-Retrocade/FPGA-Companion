@@ -44,6 +44,9 @@
 #include "bootloader_data.h"
 #include "../sdc.h"
 #include "../osd.h"
+#include "../hid.h"
+
+#include <strings.h>  // for strcasecmp
 
 static const char *TAG = "ota_server";
 
@@ -1117,6 +1120,11 @@ static esp_err_t handle_rom_load(httpd_req_t *req)
     if (httpd_query_key_value(query, "insert", insert_str, sizeof(insert_str)) == ESP_OK)
         do_insert = (strcmp(insert_str, "0") != 0);
 
+    char run_str[8] = {0};
+    bool do_run = true;  /* auto-type LOAD/RUN after a successful C64 disk/PRG insert unless ?run=0 */
+    if (httpd_query_key_value(query, "run", run_str, sizeof(run_str)) == ESP_OK)
+        do_run = (strcmp(run_str, "0") != 0);
+
     if (!rom_load_name_is_safe(name)) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
                             "Invalid name: use a bare filename with an extension, no '/', '\\' or '..'");
@@ -1219,9 +1227,29 @@ static esp_err_t handle_rom_load(httpd_req_t *req)
         ESP_LOGW(TAG, "OSD is open -- file saved but skipping hot-insert to avoid a race");
     }
 
+    /* Mounting a C64 disk/PRG only makes it visible to the core -- BASIC still
+     * needs LOAD"*",8,1 + RUN typed at the prompt to actually execute it (PRG
+     * files skip straight to RUN: the core's loader already injects them into
+     * RAM and fakes up BASIC's LOAD-completion state, see loader_sd_card.sv's
+     * inj_meminit). Auto-type it over the same SPI keyboard path a real
+     * keyboard uses, so this works even with no keyboard attached. */
+    bool autotyped = false;
+    if (inserted && do_run && core_id == CORE_ID_C64) {
+        const char *ext = strrchr(name, '.');
+        if (ext && !strcasecmp(ext, ".prg")) {
+            vTaskDelay(pdMS_TO_TICKS(300));  /* let the core settle after insert */
+            hid_type_string("RUN\r");
+            autotyped = true;
+        } else if (ext && (!strcasecmp(ext, ".d64") || !strcasecmp(ext, ".g64"))) {
+            vTaskDelay(pdMS_TO_TICKS(300));
+            hid_type_string("LOAD\"*\",8,1\rRUN\r");
+            autotyped = true;
+        }
+    }
+
     const char *status_msg =
              !do_insert ? "Upload only (insert=0), not mounted." :
-             inserted   ? "Cartridge inserted." :
+             inserted   ? (autotyped ? "Cartridge inserted, LOAD/RUN auto-typed." : "Cartridge inserted.") :
              osd_open   ? "OSD is open; file saved but not mounted." :
                           "Mount failed (core not ready?); file saved.";
     char resp[sizeof(path) + 128];
