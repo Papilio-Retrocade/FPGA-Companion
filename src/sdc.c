@@ -82,32 +82,55 @@ int sdc_read_sector(unsigned long sector, unsigned char *buffer) {
 }
 
 int sdc_write_sector(unsigned long sector, const unsigned char *buffer) {
-  // check if sd card is still busy as it may
-  // be reading a sector for the core.
-  unsigned char status;
-  do {
+  // The gateware reports the SD card's write-response token back via the
+  // completion byte: 0x00 = accepted, 0x01 = still busy, 0x02 = card
+  // rejected the block (CRC/write error). A rejected write must be retried,
+  // never silently treated as success.
+  const int max_retries = 3;
+  const int max_busy_polls = 1000000;   // safety bound, avoids hanging forever
+
+  for(int attempt=0; attempt<max_retries; attempt++) {
+    // check if sd card is still busy as it may
+    // be reading a sector for the core.
+    unsigned char status;
+    do {
+      sdc_spi_begin();  
+      mcu_hw_spi_tx_u08(SPI_SDC_STATUS);
+      status = mcu_hw_spi_tx_u08(0);
+      mcu_hw_spi_end();  
+    } while(status & 0x02);   // card busy?
+
     sdc_spi_begin();  
-    mcu_hw_spi_tx_u08(SPI_SDC_STATUS);
-    status = mcu_hw_spi_tx_u08(0);
-    mcu_hw_spi_end();  
-  } while(status & 0x02);   // card busy?
+    mcu_hw_spi_tx_u08(SPI_SDC_MCU_WRITE);
+    mcu_hw_spi_tx_u08((sector >> 24) & 0xff);
+    mcu_hw_spi_tx_u08((sector >> 16) & 0xff);
+    mcu_hw_spi_tx_u08((sector >> 8) & 0xff);
+    mcu_hw_spi_tx_u08(sector & 0xff);
 
-  sdc_spi_begin();  
-  mcu_hw_spi_tx_u08(SPI_SDC_MCU_WRITE);
-  mcu_hw_spi_tx_u08((sector >> 24) & 0xff);
-  mcu_hw_spi_tx_u08((sector >> 16) & 0xff);
-  mcu_hw_spi_tx_u08((sector >> 8) & 0xff);
-  mcu_hw_spi_tx_u08(sector & 0xff);
+    // write sector data
+    for(int i=0;i<512;i++) mcu_hw_spi_tx_u08(buffer[i]);  
 
-  // write sector data
-  for(int i=0;i<512;i++) mcu_hw_spi_tx_u08(buffer[i]);  
+    unsigned char result;
+    int polls = 0;
+    do {
+      result = mcu_hw_spi_tx_u08(0);
+      if(++polls > max_busy_polls) {
+        sdc_debugf("sdc_write_sector(%lu): timed out waiting for completion", sector);
+        mcu_hw_spi_end();
+        return -1;
+      }
+    } while(result == 0x01);   // wait for ready
 
-  // todo: add timeout
-  while(mcu_hw_spi_tx_u08(0));  // wait for ready
+    mcu_hw_spi_end();
 
-  mcu_hw_spi_end();
+    if(result == 0x00) return 0;   // success
 
-  return 0;
+    sdc_debugf("sdc_write_sector(%lu): card rejected write (attempt %d/%d), retrying",
+               sector, attempt+1, max_retries);
+  }
+
+  sdc_debugf("sdc_write_sector(%lu): giving up after %d retries", sector, max_retries);
+  return -1;
 }
 
 // -------------------- fatfs read/write interface to sd card connected to fpga -------------------
@@ -130,14 +153,19 @@ static SDC_RESULT sdc_write(const BYTE *buff, LBA_t sector, UINT count) {
   sdc_debugf("sdc_write(%p,%lu,%u)", buff, sector, count);  
   // fatfs issues multi-sector transfers for large writes; transfer every sector
   for(UINT i=0;i<count;i++)
-    sdc_write_sector(sector+i, buff+512*i);
-  return 0;
+    if(sdc_write_sector(sector+i, buff+512*i) != 0)
+      return RES_ERROR;
+  return RES_OK;
 }
 
 static SDC_RESULT sdc_ioctl(BYTE cmd, void *buff) {
   sdc_debugf("sdc_ioctl(%d,%p)", cmd, buff);
 
   switch(cmd) {
+  case CTRL_SYNC:
+    // every sdc_write_sector() call already commits synchronously, nothing to flush
+    return RES_OK;
+    break;
   case GET_SECTOR_SIZE:
     *((WORD*) buff) = 512;
     return RES_OK;
@@ -322,17 +350,20 @@ int sdc_handle_event(void) {
   for(int i=0;i<4;i++) rsector = (rsector << 8) | mcu_hw_spi_tx_u08(0); 
   mcu_hw_spi_end();
 
+  if(!request) return 0;
+
   int drive = 0;
   while(!(request & (1<<drive))) drive++;
 
-  if(request) {
-    if(!fil[drive].flag) {
-      // no file selected
-      // this should actually never happen as the core won't request
-      // data if it hasn't been told that an image is inserted
-      sdc_debugf("event drive %d but no file open (req=%02x)", drive, request);
-      return -1;
-    }
+  if(drive >= MAX_DRIVES) return -1;
+
+  if(!fil[drive].flag) {
+    // no file selected
+    // this should actually never happen as the core won't request
+    // data if it hasn't been told that an image is inserted
+    sdc_debugf("event drive %d but no file open (req=%02x)", drive, request);
+    return -1;
+  }
     
     // ---- figure out which physical sector to use ----
   
@@ -367,8 +398,7 @@ int sdc_handle_event(void) {
     
     mcu_hw_spi_end();
 
-    sdc_unlock();
-  }
+  sdc_unlock();
 
   return 0;
 }
@@ -483,10 +513,14 @@ int sdc_image_open(int drive, char *name) {
   if(!name) { lba_offset[drive] = 0; return 0; }
 
   // assemble full name incl. path
-  char fname[strlen(cwd[drive]) + strlen(name) + 2];
-  strcpy(fname, cwd[drive]);
-  strcat(fname, "/");
-  strcat(fname, name);
+  char fname[strlen(name) + strlen(cwd[drive]) + 2];
+  if(name[0] == '/') {
+    strcpy(fname, name);
+  } else {
+    strcpy(fname, cwd[drive]);
+    strcat(fname, "/");
+    strcat(fname, name);
+  }
   
   sdc_lock();
   
@@ -500,10 +534,11 @@ int sdc_image_open(int drive, char *name) {
   
   sdc_debugf("Mounting %s", fname);
 
-  if(f_open(&fil[drive], fname, FA_OPEN_EXISTING | FA_READ) != 0) {
-    sdc_debugf("file open failed");
+  FRESULT open_result = f_open(&fil[drive], fname, FA_OPEN_EXISTING | FA_READ);
+  if(open_result != FR_OK) {
+    sdc_debugf("file open failed: %d", open_result);
     sdc_unlock();
-    return -1;
+    return -100 - (int)open_result;
   } else {
     sdc_debugf("file opened, cl=%lu(%lu)",
 	   fil[drive].obj.sclust, clst2sect(fil[drive].obj.sclust));
@@ -534,7 +569,7 @@ int sdc_image_open(int drive, char *name) {
 	fil[drive].cltbl = NULL;
 
 	sdc_unlock();
-	return -1;
+  return -3;
       } else 
 	sdc_debugf("Link table ok");
     }

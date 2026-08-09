@@ -1091,13 +1091,15 @@ static bool rom_load_name_is_safe(const char *name)
 }
 
 /* =========================================================================
- * POST /rom-load?name=<filename>[&insert=0]
+ * POST /rom-load?name=<filename>[&insert=0][&existing=1]
  *
  * Uploads a ROM/cart/disk image to /roms/<filename> on the SD card, then
  * hot-inserts it into drive 0 via sdc_image_open() -- exactly what the OSD
  * file browser does when a user picks a file. Zero gateware changes; works
  * on every core (A2600, NES, SNES, C64, ...) that reads images from the SD
- * card. Pass ?insert=0 to upload without mounting.
+ * card. Pass ?insert=0 to upload without mounting, or ?drive=N to select a
+ * non-default image slot. Pass ?existing=1 to insert an existing root-level
+ * file without uploading it.
  *
  * Usage:
  *   curl -X POST "http://<device-ip>:3232/rom-load?name=frogger.a26" --data-binary @frogger.a26
@@ -1108,7 +1110,14 @@ static esp_err_t handle_rom_load(httpd_req_t *req)
     char query[192]       = {0};
     char name[FF_LFN_BUF] = {0};
     char insert_str[8]    = {0};
+    char drive_str[8]     = {0};
+    char existing_str[8]  = {0};
+    char folder_str[8]    = {0};
     bool do_insert         = true;
+    bool use_existing      = false;
+    bool existing_in_roms  = false;
+    bool upload_in_roms    = true;
+    int load_drive         = ROM_LOAD_DRIVE;
 
     if (httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK ||
         httpd_query_key_value(query, "name", name, sizeof(name)) != ESP_OK) {
@@ -1119,6 +1128,32 @@ static esp_err_t handle_rom_load(httpd_req_t *req)
 
     if (httpd_query_key_value(query, "insert", insert_str, sizeof(insert_str)) == ESP_OK)
         do_insert = (strcmp(insert_str, "0") != 0);
+
+    if (httpd_query_key_value(query, "existing", existing_str, sizeof(existing_str)) == ESP_OK)
+        use_existing = (strcmp(existing_str, "1") == 0);
+
+    /* Existing-file requests default to the root for backward compatibility;
+     * uploads default to /roms unless folder=root is explicitly requested. */
+    upload_in_roms = !use_existing;
+
+    if (httpd_query_key_value(query, "folder", folder_str, sizeof(folder_str)) == ESP_OK) {
+        if (strcmp(folder_str, "root") != 0 && strcmp(folder_str, "roms") != 0) {
+            httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
+                                "Invalid folder: use root or roms");
+            return ESP_FAIL;
+        }
+        existing_in_roms = (strcmp(folder_str, "roms") == 0);
+        upload_in_roms = existing_in_roms;
+    }
+
+    if (httpd_query_key_value(query, "drive", drive_str, sizeof(drive_str)) == ESP_OK) {
+        if (drive_str[0] < '0' || drive_str[0] > '5' || drive_str[1] != '\0') {
+            httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
+                                "Invalid drive: use an image slot from 0 to 5");
+            return ESP_FAIL;
+        }
+        load_drive = drive_str[0] - '0';
+    }
 
     char run_str[8] = {0};
     bool do_run = true;  /* auto-type LOAD/RUN after a successful C64 disk/PRG insert unless ?run=0 */
@@ -1131,12 +1166,12 @@ static esp_err_t handle_rom_load(httpd_req_t *req)
         return ESP_FAIL;
     }
 
-    if (req->content_len == 0) {
+    if (!use_existing && req->content_len == 0) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Empty body");
         return ESP_FAIL;
     }
 
-    if (req->content_len > ROM_LOAD_MAX_SIZE) {
+    if (!use_existing && req->content_len > ROM_LOAD_MAX_SIZE) {
         ESP_LOGE(TAG, "ROM too large: %d bytes (max %d)", req->content_len, ROM_LOAD_MAX_SIZE);
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Data too large (max 1 MB)");
         return ESP_FAIL;
@@ -1150,78 +1185,120 @@ static esp_err_t handle_rom_load(httpd_req_t *req)
     xSemaphoreGive(s_jtag_mutex);
 
     char path[sizeof(ROM_LOAD_DIR) + FF_LFN_BUF + 2];
-    snprintf(path, sizeof(path), ROM_LOAD_DIR "/%s", name);
+    snprintf(path, sizeof(path), upload_in_roms ? ROM_LOAD_DIR "/%s" : "/%s", name);
 
-    ESP_LOGI(TAG, "ROM load: %d bytes -> %s", req->content_len, path);
+    ESP_LOGI(TAG, "ROM load: %d bytes -> %s%s", req->content_len, path,
+             use_existing ? " (existing file)" : "");
 
-    sdc_lock();
-    f_mkdir(ROM_LOAD_DIR);  /* ignore error: FR_EXIST if it's already there */
+    int written = 0;
+    if (!use_existing) {
+        /* BLE HID scanning shares the radio with WiFi and can stall the
+         * upload's TCP recv badly enough to time out -- pause it for the
+         * duration of the write, same as every other flash/SD write path. */
+        bt_hid_set_scan_paused(true);
+        sdc_lock();
+        f_mkdir(ROM_LOAD_DIR);  /* ignore error: FR_EXIST if it's already there */
 
-    FIL fil;
-    if (f_open(&fil, path, FA_WRITE | FA_CREATE_ALWAYS) != FR_OK) {
-        sdc_unlock();
-        ESP_LOGE(TAG, "f_open failed for %s (no SD card?)", path);
-        return ota_send_service_unavailable(req, "SD card write failed (no card inserted?)\r\n");
-    }
-
-    char *buf = malloc(OTA_RECV_BUF);
-    if (!buf) {
-        f_close(&fil);
-        sdc_unlock();
-        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Out of memory");
-        return ESP_FAIL;
-    }
-
-    int  remaining = req->content_len;
-    int  written   = 0;
-    bool recv_err  = false;
-
-    while (remaining > 0) {
-        int to_recv = (remaining < OTA_RECV_BUF) ? remaining : OTA_RECV_BUF;
-        int recv    = httpd_req_recv(req, buf, to_recv);
-        if (recv == HTTPD_SOCK_ERR_TIMEOUT) continue;
-        if (recv <= 0) {
-            ESP_LOGE(TAG, "Receive error (%d) after %d bytes", recv, written);
-            recv_err = true;
-            break;
+        FIL fil;
+        if (f_open(&fil, path, FA_WRITE | FA_CREATE_ALWAYS) != FR_OK) {
+            sdc_unlock();
+            bt_hid_set_scan_paused(false);
+            ESP_LOGE(TAG, "f_open failed for %s (no SD card?)", path);
+            return ota_send_service_unavailable(req, "SD card write failed (no card inserted?)\r\n");
         }
 
-        UINT bw = 0;
-        if (f_write(&fil, buf, recv, &bw) != FR_OK || bw != (UINT)recv) {
-            ESP_LOGE(TAG, "SD write error after %d bytes", written);
-            recv_err = true;
-            break;
+        char *buf = malloc(OTA_RECV_BUF);
+        if (!buf) {
+            f_close(&fil);
+            sdc_unlock();
+            bt_hid_set_scan_paused(false);
+            httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Out of memory");
+            return ESP_FAIL;
         }
 
-        written   += recv;
-        remaining -= recv;
-    }
+        int  remaining = req->content_len;
+        bool recv_err  = false;
 
-    free(buf);
-    f_close(&fil);
+        while (remaining > 0) {
+            int to_recv = (remaining < OTA_RECV_BUF) ? remaining : OTA_RECV_BUF;
+            int recv    = httpd_req_recv(req, buf, to_recv);
+            if (recv == HTTPD_SOCK_ERR_TIMEOUT) continue;
+            if (recv <= 0) {
+                ESP_LOGE(TAG, "Receive error (%d) after %d bytes", recv, written);
+                recv_err = true;
+                break;
+            }
 
-    if (recv_err) {
-        f_unlink(path);  /* don't leave a half-written ROM the OSD could later pick up */
+            UINT bw = 0;
+            if (f_write(&fil, buf, recv, &bw) != FR_OK || bw != (UINT)recv) {
+                ESP_LOGE(TAG, "SD write error after %d bytes", written);
+                recv_err = true;
+                break;
+            }
+
+            written   += recv;
+            remaining -= recv;
+        }
+
+        free(buf);
+
+        FRESULT sync_result = FR_OK;
+        FRESULT close_result = FR_OK;
+        FRESULT stat_result = FR_OK;
+        FILINFO stat_info = {0};
+        if (!recv_err) {
+            sync_result = f_sync(&fil);
+            if (sync_result != FR_OK)
+                ESP_LOGE(TAG, "SD sync failed for %s: %d", path, sync_result);
+        }
+        close_result = f_close(&fil);
+        if (close_result != FR_OK)
+            ESP_LOGE(TAG, "SD close failed for %s: %d", path, close_result);
+
+        if (!recv_err && sync_result == FR_OK && close_result == FR_OK) {
+            stat_result = f_stat(path, &stat_info);
+            if (stat_result == FR_OK) {
+                ESP_LOGI(TAG, "SD stat verified: %s (%lu bytes)",
+                         path, (unsigned long)stat_info.fsize);
+                if (stat_info.fsize != (FSIZE_t)written) {
+                    ESP_LOGE(TAG, "SD stat size mismatch for %s: expected %d, got %lu",
+                             path, written, (unsigned long)stat_info.fsize);
+                    stat_result = FR_INVALID_OBJECT;
+                }
+            } else {
+                ESP_LOGE(TAG, "SD stat failed for %s: %d", path, stat_result);
+            }
+        }
+
+        if (recv_err || sync_result != FR_OK || close_result != FR_OK || stat_result != FR_OK) {
+            f_unlink(path);  /* don't leave a half-written ROM the OSD could later pick up */
+            sdc_unlock();
+            bt_hid_set_scan_paused(false);
+            httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Upload failed, partial file removed");
+            return ESP_FAIL;
+        }
+
         sdc_unlock();
-        httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Upload failed, partial file removed");
-        return ESP_FAIL;
+        bt_hid_set_scan_paused(false);
+
+        ESP_LOGI(TAG, "ROM write complete: %d bytes -> %s", written, path);
     }
-
-    sdc_unlock();
-
-    ESP_LOGI(TAG, "ROM write complete: %d bytes -> %s", written, path);
 
     bool osd_open  = osd_is_visible();
     bool inserted  = false;
+    int mount_result = 0;
     if (do_insert && !osd_open) {
-        /* sdc_set_default() points drive 0's cwd at /roms; sdc_image_open()
+        /* sdc_set_default() points the selected drive at the file path;
+         * sdc_image_open()
          * then opens the file and reports it to the core -- same call the
          * OSD file browser makes when a user picks a file. */
-        sdc_set_default(ROM_LOAD_DRIVE, path);
-        if (sdc_image_open(ROM_LOAD_DRIVE, name) == 0) {
+        sdc_set_default(load_drive, path);
+        mount_result = sdc_image_open(load_drive,
+                          (use_existing && existing_in_roms) ? path : name);
+        if (mount_result == 0) {
             inserted = true;
         } else {
-            ESP_LOGE(TAG, "sdc_image_open failed for %s", path);
+            ESP_LOGE(TAG, "sdc_image_open failed for %s (result=%d)", path, mount_result);
         }
     } else if (do_insert && osd_open) {
         ESP_LOGW(TAG, "OSD is open -- file saved but skipping hot-insert to avoid a race");
@@ -1248,17 +1325,98 @@ static esp_err_t handle_rom_load(httpd_req_t *req)
     }
 
     const char *status_msg =
-             !do_insert ? "Upload only (insert=0), not mounted." :
+             !do_insert ? (use_existing ? "Existing file selected, not mounted." : "Upload only (insert=0), not mounted.") :
              inserted   ? (autotyped ? "Cartridge inserted, LOAD/RUN auto-typed." : "Cartridge inserted.") :
              osd_open   ? "OSD is open; file saved but not mounted." :
-                          "Mount failed (core not ready?); file saved.";
+                          "Mount failed; file saved.";
     char resp[sizeof(path) + 128];
     snprintf(resp, sizeof(resp),
-             "ROM upload successful! %d bytes -> %s\r\n%s\r\n",
-             written, path, status_msg);
+             "%s! %d bytes -> %s\r\n%s\r\nMount result: %d\r\n",
+             use_existing ? "Existing ROM request" : "ROM upload successful",
+             written, path, status_msg, mount_result);
     httpd_resp_set_type(req, "text/plain");
     httpd_resp_sendstr(req, resp);
 
+    return ESP_OK;
+}
+
+/* =========================================================================
+ * POST /type
+ *
+ * Types raw text over the same SPI keyboard path a real USB/BLE keyboard
+ * uses -- lets you drive the running core interactively over HTTP when no
+ * physical keyboard is attached (or the USB Host/BLE keyboard stack isn't
+ * working). Body is plain ASCII; send a literal \r for RETURN.
+ *
+ * Bracketed {tokens} instead drive the OSD menu (same effect as F12 / cursor
+ * keys / Enter on a real keyboard, see kbd_parse()): {osd} toggles the menu
+ * open/closed, {up} {down} {left} {right} {pgup} {pgdn} {select} navigate it.
+ * Plain text and {tokens} may be mixed in one request.
+ *
+ * Usage:
+ *   curl -X POST http://<device-ip>:3232/type --data-binary 'LIST
+ * '
+ *   curl -X POST http://<device-ip>:3232/type --data-binary '{osd}'
+ * ========================================================================= */
+
+#define TYPE_MAX_LEN 256
+
+static esp_err_t handle_type_string(httpd_req_t *req)
+{
+    if (req->content_len <= 0 || req->content_len >= TYPE_MAX_LEN) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
+                            "Body must be 1..255 bytes of text to type");
+        return ESP_FAIL;
+    }
+
+    char text[TYPE_MAX_LEN];
+    int  received = 0;
+    while (received < req->content_len) {
+        int recv = httpd_req_recv(req, text + received, req->content_len - received);
+        if (recv == HTTPD_SOCK_ERR_TIMEOUT) continue;
+        if (recv <= 0) {
+            httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Receive error");
+            return ESP_FAIL;
+        }
+        received += recv;
+    }
+    text[received] = '\0';
+
+    ESP_LOGI(TAG, "Typing %d bytes over SPI keyboard", received);
+
+    /* Split on {token} runs: plain text goes through hid_type_string(), each
+     * {token} goes through hid_send_menu_command() to drive the OSD. */
+    char  plain[TYPE_MAX_LEN];
+    char *p = text;
+    while (*p) {
+        int plain_len = 0;
+        while (*p && *p != '{' && plain_len < (int)sizeof(plain) - 1)
+            plain[plain_len++] = *p++;
+        if (plain_len > 0) {
+            plain[plain_len] = '\0';
+            hid_type_string(plain);
+        }
+
+        if (*p == '{') {
+            char *end = strchr(p, '}');
+            if (!end) break;  /* unterminated token, stop */
+            char token[16];
+            size_t tok_len = (size_t)(end - p - 1);
+            if (tok_len >= sizeof(token)) tok_len = sizeof(token) - 1;
+            memcpy(token, p + 1, tok_len);
+            token[tok_len] = '\0';
+            if (!strcasecmp(token, "enter") || !strcasecmp(token, "return"))
+                hid_type_string("\r");
+            else if (!strcasecmp(token, "space"))
+                hid_type_string(" ");
+            else if (!hid_send_menu_command(token))
+                ESP_LOGW(TAG, "Unrecognized menu token: {%s}", token);
+            p = end + 1;
+        }
+    }
+
+    httpd_resp_set_type(req, "text/plain");
+    httpd_resp_sendstr(req, "Typed.\r\n");
     return ESP_OK;
 }
 
@@ -1355,12 +1513,19 @@ void ota_server_start(void)
     };
     httpd_register_uri_handler(server, &rom_load_uri);
 
+    static const httpd_uri_t type_uri = {
+        .uri     = "/type",
+        .method  = HTTP_POST,
+        .handler = handle_type_string,
+    };
+    httpd_register_uri_handler(server, &type_uri);
+
     /* OPTIONS preflight for every POST endpoint (Chrome sends this before
      * each cross-origin POST when Private Network Access is in play). */
     static const char *cors_paths[] = {
-        "/update", "/fpga-update", "/fpga-jtag-sram", "/fpga-recover", "/flash-write", "/rom-load",
+        "/update", "/fpga-update", "/fpga-jtag-sram", "/fpga-recover", "/flash-write", "/rom-load", "/type",
     };
-    static httpd_uri_t options_uris[6];
+    static httpd_uri_t options_uris[7];
     for (size_t i = 0; i < sizeof(cors_paths) / sizeof(cors_paths[0]); i++) {
         options_uris[i].uri     = cors_paths[i];
         options_uris[i].method  = HTTP_OPTIONS;

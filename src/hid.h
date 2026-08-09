@@ -44,4 +44,11 @@ void hid_release_joystick(uint8_t idx);
 // a C64 LOAD/RUN sequence) without any physical keyboard involved.
 void hid_type_string(const char *str);
 
+// Drive the OSD menu the same way F12 / cursor keys / Enter do from a real
+// keyboard (see kbd_parse()'s OSD intercept). Recognized (case-insensitive)
+// command names: osd, up, down, left, right, select, pgup, pgdn. "osd"
+// toggles show/hide; the rest only have an effect while the OSD is visible.
+// Returns false for an unrecognized command name.
+bool hid_send_menu_command(const char *cmd);
+
 #endif // HID_H

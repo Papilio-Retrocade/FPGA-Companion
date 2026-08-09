@@ -451,9 +451,64 @@ static const esp_flash_spi_device_config_t flash_device_cfg = {
     .freq_mhz  = 20
 };
 
+  static spi_device_handle_t spi;
+  static SemaphoreHandle_t sem;
+
+/* Return the external flash to standard SPI mode before esp_flash_init().
+ * The C64 core leaves the W25Q device in dual-I/O continuous-read mode;
+ * without an explicit recovery, the first command from the SRAM bridge is
+ * interpreted as data and the ID probe reports an unsupported chip. */
+static esp_err_t reset_external_flash(void) {
+  esp_err_t err = ESP_OK;
+  uint8_t ignored_rx[4] = { 0 };
+  spi_transaction_t trans = {
+    .cmd = 0,
+    .addr = 0,
+    .length = 0,
+    .flags = SPI_TRANS_USE_TXDATA,
+    .tx_data = { 0 },
+    .rx_buffer = ignored_rx
+  };
+
+  xSemaphoreTake(sem, portMAX_DELAY);
+  gpio_set_direction(PIN_NUM_FLASH_CS, GPIO_MODE_OUTPUT);
+  gpio_set_level(PIN_NUM_FLASH_CS, 1);
+
+  /* Match flash_dspi.v: 16 ones with CS asserted exits continuous-read mode. */
+  trans.length = 16;
+  trans.rxlength = 16;
+  trans.tx_data[0] = 0xff;
+  trans.tx_data[1] = 0xff;
+  gpio_set_level(PIN_NUM_FLASH_CS, 0);
+  err = spi_device_polling_transmit(spi, &trans);
+  gpio_set_level(PIN_NUM_FLASH_CS, 1);
+
+  if (err == ESP_OK) {
+    /* 0x66 and 0x99 must be separate transactions with CS released between
+     * them, as required by the JEDEC software reset sequence. */
+    trans.length = 8;
+    trans.rxlength = 8;
+    trans.tx_data[0] = 0x66;
+    gpio_set_level(PIN_NUM_FLASH_CS, 0);
+    err = spi_device_polling_transmit(spi, &trans);
+    gpio_set_level(PIN_NUM_FLASH_CS, 1);
+  }
+
+  if (err == ESP_OK) {
+    trans.tx_data[0] = 0x99;
+    gpio_set_level(PIN_NUM_FLASH_CS, 0);
+    err = spi_device_polling_transmit(spi, &trans);
+    gpio_set_level(PIN_NUM_FLASH_CS, 1);
+  }
+
+  xSemaphoreGive(sem);
+  if (err == ESP_OK) {
+    esp_rom_delay_us(3000);
+  }
+  return err;
+}
+
 extern TaskHandle_t com_task_handle;
-static spi_device_handle_t spi;
-static SemaphoreHandle_t sem;
 
 static void irq_handler(void *) {
   // debugf("IRQ");
@@ -541,6 +596,12 @@ esp_err_t mcu_hw_reinit_flash(void) {
   }
 
   ext_flash_ready = false;
+
+  esp_err_t reset_err = reset_external_flash();
+  if (reset_err != ESP_OK) {
+    debugf("External flash reset failed: %s", esp_err_to_name(reset_err));
+    return reset_err;
+  }
 
   for (int attempt = 0; attempt < MAX_RETRIES; attempt++) {
     /* Remove the existing device handle to discard all internal state. */

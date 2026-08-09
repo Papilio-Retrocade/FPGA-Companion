@@ -9,7 +9,8 @@
 
 #include "mcu_hw.h"
 
-#include <string.h>  // for memcpy
+#include <string.h>   // for memcpy
+#include <strings.h>  // for strcasecmp
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"  // for vTaskDelay in hid_type_string()
@@ -42,6 +43,13 @@ static void kbd_tx(uint8_t byte) {
 // Map an ASCII character to a USB HID keyboard usage code + whether left
 // shift is needed to produce it. Only covers what's needed to auto-type
 // BASIC commands (letters, digits, space/return, and a handful of symbols).
+//
+// NOTE: for the C64 core, core_map_key() is an identity passthrough -- these
+// raw HID codes go straight into core_c64.c's keymap table, which remaps PC
+// key *positions* to different C64 symbols (it is NOT a USB-HID-to-ASCII
+// table). Per that table: HID 0x34 (PC ') -> C64 ';', HID 0x33 (PC ;) -> C64
+// ':', HID 0x30 (PC ]) -> C64 '*' unshifted. The C64 has no dedicated quote
+// key at all -- like real hardware, '"' is SHIFT+2 (HID 0x1F).
 static bool ascii_to_hid(char c, uint8_t *code, bool *shift) {
   *shift = false;
   if(c >= 'a' && c <= 'z') c -= ('a' - 'A');  // fold to upper; C64 unshifted = uppercase
@@ -50,16 +58,17 @@ static bool ascii_to_hid(char c, uint8_t *code, bool *shift) {
   if(c == '0')             { *code = 0x27; return true; }
   switch(c) {
     case '\r': case '\n': *code = 0x28; return true;                 // return/enter
+    case '\x08':          *code = 0x2A; return true;                 // backspace (C64: DEL)
     case ' ':              *code = 0x2C; return true;                 // space
     case ',':              *code = 0x36; return true;                 // comma
     case '.':               *code = 0x37; return true;                // period
     case '/':               *code = 0x38; return true;                // slash
     case '-':               *code = 0x2D; return true;                // minus
     case '=':               *code = 0x2E; return true;                // equals
-    case ';':               *code = 0x33; return true;                // semicolon
-    case '"':  *code = 0x34; *shift = true; return true;              // quote (shift+')
-    case '*':  *code = 0x25; *shift = true; return true;               // asterisk (shift+8)
-    case ':':  *code = 0x33; *shift = true; return true;               // colon (shift+;)
+    case ';':               *code = 0x34; return true;                // C64 ';' via PC ' key position
+    case ':':               *code = 0x33; return true;                // C64 ':' via PC ; key position
+    case '"':  *code = 0x1F; *shift = true; return true;              // quote (shift+2, like real C64)
+    case '*':  *code = 0x30; return true;                              // C64 '*' via PC ] key position
   }
   return false;
 }
@@ -72,6 +81,13 @@ static bool ascii_to_hid(char c, uint8_t *code, bool *shift) {
 
 void hid_type_string(const char *str) {
   for(const char *p = str; *p; p++) {
+    // Mirror real hardware's kbd_parse(): while the OSD is open, Return/Space
+    // select the highlighted menu entry instead of being typed into the core.
+    if((*p == '\r' || *p == '\n' || *p == ' ') && osd_is_visible()) {
+      menu_notify(MENU_EVENT_SELECT);
+      continue;
+    }
+
     uint8_t code;
     bool shift;
     if(!ascii_to_hid(*p, &code, &shift)) continue;  // skip unmapped characters
@@ -86,6 +102,24 @@ void hid_type_string(const char *str) {
     if(shift) kbd_tx(0x80 | core_map_modifier_key(1));  // left shift up
     vTaskDelay(pdMS_TO_TICKS(AUTOTYPE_KEY_GAP_MS));
   }
+}
+
+bool hid_send_menu_command(const char *cmd) {
+  unsigned long msg;
+  if(!strcasecmp(cmd, "osd"))         msg = osd_is_visible() ? MENU_EVENT_HIDE : MENU_EVENT_SHOW;
+  else if(!strcasecmp(cmd, "show"))   msg = MENU_EVENT_SHOW;
+  else if(!strcasecmp(cmd, "hide"))   msg = MENU_EVENT_HIDE;
+  else if(!strcasecmp(cmd, "up"))     msg = MENU_EVENT_UP;
+  else if(!strcasecmp(cmd, "down"))   msg = MENU_EVENT_DOWN;
+  else if(!strcasecmp(cmd, "left"))   msg = MENU_EVENT_LEFT;
+  else if(!strcasecmp(cmd, "right"))  msg = MENU_EVENT_RIGHT;
+  else if(!strcasecmp(cmd, "select")) msg = MENU_EVENT_SELECT;
+  else if(!strcasecmp(cmd, "pgup"))   msg = MENU_EVENT_PGUP;
+  else if(!strcasecmp(cmd, "pgdn"))   msg = MENU_EVENT_PGDOWN;
+  else return false;
+
+  menu_notify(msg);
+  return true;
 }
 
 // the c64 core can use the numerical pad on the keyboard to
