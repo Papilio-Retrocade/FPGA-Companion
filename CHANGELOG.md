@@ -48,6 +48,17 @@ This fork adds ESP32-S3 support for the [Papilio Retrocade](https://papilioworks
   if formatting fails or the response would be truncated.
 - Publish a complete 4 MB migration image for Loader provisioning compatibility.
 
+## [2.2.5] - 2026-12-11
+
+### Fixed
+- A USB keyboard and a USB gamepad connected together through a hub no longer
+  crash and reboot the ESP32 (a panic every ~9 s). The `usb_host_hid` 1.0.0
+  component matched an input transfer to its HID interface by endpoint
+  address alone; both devices used IN endpoint 0x81, so the second device's
+  first report hit the wrong interface and failed an assert. The lookup now
+  also matches the USB device. The component is vendored with this patch in
+  `src/esp32/components/usb_host_hid`.
+
 ## [1.1.1] - 2026-08-01
 
 ### Fixed
