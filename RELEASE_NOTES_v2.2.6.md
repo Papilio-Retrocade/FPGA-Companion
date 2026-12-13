@@ -24,8 +24,6 @@ together through a hub: upgrade the `espressif/usb_host_hid` library.
 
 ## Validation
 
-- A Retrocade with a hub carrying a keyboard and a gamepad (both on IN endpoint
-  0x81) found both devices and ran with no panic or reboot for more than ten
-  minutes (Wi-Fi log). The same setup panicked about nine seconds after boot
-  with `usb_host_hid` 1.0.0.
-- The exact v2.2.6 release images have not been hardware-provisioned.
+- Not yet hardware-tested on a Retrocade with `usb_host_hid` 1.2.1. The v2.2.5 patch was
+  validated with a keyboard and a gamepad on a hub; this release removes that patch in
+  favor of Espressif's own fix, so repeat that test before publishing.
