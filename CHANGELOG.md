@@ -48,6 +48,16 @@ This fork adds ESP32-S3 support for the [Papilio Retrocade](https://papilioworks
   if formatting fails or the response would be truncated.
 - Publish a complete 4 MB migration image for Loader provisioning compatibility.
 
+## [2.2.6] - 2026-12-12
+
+### Fixed
+- The real fix for the keyboard-plus-gamepad-on-a-hub reboot: upgrade
+  `espressif/usb_host_hid` from 1.0.0 to 1.2.1. Espressif fixed the interface
+  mismatch upstream in 1.0.3 (August 2024) by giving each transfer a pointer to
+  its own interface instead of looking it up by endpoint address. The patched
+  vendored copy added in 2.2.5 is removed (`src/esp32/components/usb_host_hid`);
+  the component is downloaded from the component registry again.
+
 ## [2.2.5] - 2026-12-11
 
 ### Fixed
@@ -56,8 +66,8 @@ This fork adds ESP32-S3 support for the [Papilio Retrocade](https://papilioworks
   component matched an input transfer to its HID interface by endpoint
   address alone; both devices used IN endpoint 0x81, so the second device's
   first report hit the wrong interface and failed an assert. The lookup now
-  also matches the USB device. The component is vendored with this patch in
-  `src/esp32/components/usb_host_hid`.
+  also matches the USB device. The component was vendored with this patch in
+  `src/esp32/components/usb_host_hid` (replaced by the library upgrade in 2.2.6).
 
 ## [1.1.1] - 2026-08-01
 
