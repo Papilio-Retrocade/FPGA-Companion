@@ -24,6 +24,8 @@ together through a hub: upgrade the `espressif/usb_host_hid` library.
 
 ## Validation
 
-- Not yet hardware-tested on a Retrocade with `usb_host_hid` 1.2.1. The v2.2.5 patch was
-  validated with a keyboard and a gamepad on a hub; this release removes that patch in
-  favor of Espressif's own fix, so repeat that test before publishing.
+- On a Retrocade, the exact `fpga_companion-v2.2.6.bin` (installed over the loader's OTA)
+  with a hub carrying a keyboard and a gamepad (both on IN endpoint 0x81) found both devices
+  and ran for more than 12 minutes with no panic or reboot (Wi-Fi log). The same setup
+  panicked about nine seconds after boot with `usb_host_hid` 1.0.0.
+- The `papilio-migration-v2.2.6-merged.bin` image has not been hardware-provisioned.
