@@ -12,6 +12,7 @@
 #if defined(CONFIG_WIFI_LOG_ENABLE) && defined(CONFIG_NET_RECOVERY_ENABLE)
 
 #include <string.h>
+#include <strings.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdbool.h>
@@ -30,6 +31,8 @@
 #include "net_recovery.h"
 #include "../sdc.h"
 #include "../osd.h"
+#include "../hid.h"
+#include "../sysctrl.h"  /* core_id, CORE_ID_C64 */
 
 static const char *TAG = "net_recovery";
 
@@ -90,7 +93,7 @@ static esp_err_t handle_status(httpd_req_t *req)
     const esp_partition_t *running = esp_ota_get_running_partition();
     const esp_app_desc_t  *app     = esp_app_get_description();
 
-    char buf[768];
+    char buf[1280];
     int n = snprintf(buf, sizeof(buf),
         "FPGA Companion - Network Recovery\r\n"
         "==================================\r\n"
@@ -105,11 +108,18 @@ static esp_err_t handle_status(httpd_req_t *req)
         "    curl -X POST http://<device-ip>:%d/goto-loader\r\n"
         "\r\n"
         "  Load a ROM/cart/disk image onto the SD card and hot-insert it (drive 0):\r\n"
-        "    curl -X POST \"http://<device-ip>:%d/rom-load?name=game.a26\" --data-binary @game.a26\r\n",
+        "    curl -X POST \"http://<device-ip>:%d/rom-load?name=game.a26\" --data-binary @game.a26\r\n"
+        "    (C64 .d64/.g64/.prg: LOAD/RUN is auto-typed after insert; add &run=0 to skip)\r\n"
+        "\r\n"
+        "  Type keys / drive the OSD (network keyboard):\r\n"
+        "    curl -X POST http://<device-ip>:%d/type --data-binary \"{show}{down}{select}\"\r\n"
+        "    tokens: {osd} {show} {hide} {up} {down} {left} {right} {pgup} {pgdn} {select} {enter} {space}\r\n"
+        "PAPILIO_FEATURES rom-load type\r\n",
         app->version,
         running ? running->label : "unknown",
         app->version,
         app->date, app->time,
+        CONFIG_NET_RECOVERY_PORT,
         CONFIG_NET_RECOVERY_PORT,
         CONFIG_NET_RECOVERY_PORT);
 
@@ -222,6 +232,12 @@ static esp_err_t handle_rom_load(httpd_req_t *req)
     if (httpd_query_key_value(query, "insert", insert_str, sizeof(insert_str)) == ESP_OK)
         do_insert = (strcmp(insert_str, "0") != 0);
 
+    /* Auto-type LOAD/RUN after a successful C64 disk/PRG insert unless ?run=0 */
+    char run_str[8] = {0};
+    bool do_run     = true;
+    if (httpd_query_key_value(query, "run", run_str, sizeof(run_str)) == ESP_OK)
+        do_run = (strcmp(run_str, "0") != 0);
+
     if (!rom_load_name_is_safe(name)) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
                             "Invalid name: use a bare filename with an extension, no '/', '\\' or '..'");
@@ -317,9 +333,30 @@ static esp_err_t handle_rom_load(httpd_req_t *req)
         ESP_LOGW(TAG, "OSD is open -- file saved but skipping hot-insert to avoid a race");
     }
 
+    /* Mounting a C64 disk/PRG only makes it visible to the core: BASIC still
+     * needs LOAD"*",8,1 + RUN typed at the prompt (a PRG skips to RUN because
+     * the core's loader injects it into RAM, see loader_sd_card.sv's
+     * inj_meminit). Type it over the SPI keyboard path, so no physical
+     * keyboard is needed. */
+    bool autotyped = false;
+    if (inserted && do_run && core_id == CORE_ID_C64) {
+        const char *ext = strrchr(name, '.');
+        if (ext && !strcasecmp(ext, ".prg")) {
+            vTaskDelay(pdMS_TO_TICKS(300));  /* let the core settle after insert */
+            ESP_LOGI(TAG, "NETKBD: auto-type RUN");
+            hid_type_string("RUN\r");
+            autotyped = true;
+        } else if (ext && (!strcasecmp(ext, ".d64") || !strcasecmp(ext, ".g64"))) {
+            vTaskDelay(pdMS_TO_TICKS(300));
+            ESP_LOGI(TAG, "NETKBD: auto-type LOAD\"*\",8,1 + RUN");
+            hid_type_string("LOAD\"*\",8,1\rRUN\r");
+            autotyped = true;
+        }
+    }
+
     const char *status_msg =
              !do_insert ? "Upload only (insert=0), not mounted." :
-             inserted   ? "Cartridge inserted." :
+             inserted   ? (autotyped ? "Cartridge inserted, LOAD/RUN auto-typed." : "Cartridge inserted.") :
              osd_open   ? "OSD is open; file saved but not mounted." :
                           "Mount failed (core not ready?); file saved.";
     char resp[sizeof(path) + 128];
@@ -333,6 +370,97 @@ static esp_err_t handle_rom_load(httpd_req_t *req)
 }
 
 /* =========================================================================
+ * POST /type
+ *
+ * Network keyboard. Types the request body over the same SPI keyboard path a
+ * real USB/BLE keyboard uses, and drives the OSD with {token}s. Lets a person
+ * or an AI agent operate the running core with no keyboard on the board.
+ *
+ *   Plain text            typed into the core (C64: uppercase, '"' = shift+2)
+ *   {enter} {space}       Return / Space (select the entry when the OSD is open)
+ *   {osd}                 toggle the OSD, like F12
+ *   {show} {hide}         open / close the OSD
+ *   {up} {down} {left} {right} {pgup} {pgdn} {select}   navigate the OSD
+ *
+ * Every request is logged as "NETKBD: <body>" so the WiFi log shows what was
+ * sent right before the OSD's own "MNU:" lines.
+ *
+ *   curl -X POST http://<device-ip>:3232/type --data-binary "{show}{down}{select}"
+ *   curl -X POST http://<device-ip>:3232/type --data-binary "LIST{enter}"
+ *
+ * Ported from the unmerged Aug 2026 branch feature/c64-autotype-load-run.
+ * ========================================================================= */
+
+#define TYPE_MAX_LEN 256
+
+static esp_err_t handle_type_string(httpd_req_t *req)
+{
+    if (req->content_len <= 0 || req->content_len >= TYPE_MAX_LEN) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
+                            "Body must be 1..255 bytes of text to type");
+        return ESP_FAIL;
+    }
+
+    char text[TYPE_MAX_LEN];
+    int  received = 0;
+    while (received < (int)req->content_len) {
+        int recv = httpd_req_recv(req, text + received, req->content_len - received);
+        if (recv == HTTPD_SOCK_ERR_TIMEOUT) continue;
+        if (recv <= 0) {
+            httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Receive error");
+            return ESP_FAIL;
+        }
+        received += recv;
+    }
+    text[received] = '\0';
+
+    ESP_LOGI(TAG, "NETKBD: %s", text);
+
+    /* Split on {token} runs: plain text goes through hid_type_string(), each
+     * {token} goes through hid_send_menu_command() to drive the OSD. */
+    char  plain[TYPE_MAX_LEN];
+    char  unknown[64] = {0};
+    char *p = text;
+    while (*p) {
+        int plain_len = 0;
+        while (*p && *p != '{' && plain_len < (int)sizeof(plain) - 1)
+            plain[plain_len++] = *p++;
+        if (plain_len > 0) {
+            plain[plain_len] = '\0';
+            hid_type_string(plain);
+        }
+
+        if (*p == '{') {
+            char *end = strchr(p, '}');
+            if (!end) break;  /* unterminated token, stop */
+            char   token[16];
+            size_t tok_len = (size_t)(end - p - 1);
+            if (tok_len >= sizeof(token)) tok_len = sizeof(token) - 1;
+            memcpy(token, p + 1, tok_len);
+            token[tok_len] = '\0';
+            if (!strcasecmp(token, "enter") || !strcasecmp(token, "return"))
+                hid_type_string("\r");
+            else if (!strcasecmp(token, "space"))
+                hid_type_string(" ");
+            else if (!hid_send_menu_command(token)) {
+                ESP_LOGW(TAG, "NETKBD: unrecognized token {%s}", token);
+                if (!unknown[0]) snprintf(unknown, sizeof(unknown), "{%s}", token);
+            }
+            p = end + 1;
+        }
+    }
+
+    char resp[128];
+    if (unknown[0])
+        snprintf(resp, sizeof(resp), "Typed, but ignored unknown token %s.\r\n", unknown);
+    else
+        snprintf(resp, sizeof(resp), "Typed.\r\n");
+    httpd_resp_set_type(req, "text/plain");
+    httpd_resp_sendstr(req, resp);
+    return ESP_OK;
+}
+
+/* =========================================================================
  * Public API
  * ========================================================================= */
 
@@ -340,8 +468,8 @@ void net_recovery_start(void)
 {
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.server_port       = CONFIG_NET_RECOVERY_PORT;
-    /* status, goto-loader, rom-load, plus one OPTIONS preflight for each POST endpoint. */
-    cfg.max_uri_handlers  = 5;
+    /* status, goto-loader, rom-load, type, plus one OPTIONS preflight for each POST endpoint. */
+    cfg.max_uri_handlers  = 7;
     cfg.stack_size        = 8192;
     cfg.recv_wait_timeout = 15;  /* 15 s per recv -- long stalls indicate a dead TCP connection */
     cfg.send_wait_timeout = 15;
@@ -373,10 +501,17 @@ void net_recovery_start(void)
     };
     httpd_register_uri_handler(server, &rom_load_uri);
 
+    static const httpd_uri_t type_uri = {
+        .uri     = "/type",
+        .method  = HTTP_POST,
+        .handler = handle_type_string,
+    };
+    httpd_register_uri_handler(server, &type_uri);
+
     /* OPTIONS preflight for every POST endpoint (Chrome sends this before
      * each cross-origin POST when Private Network Access is in play). */
-    static const char *cors_paths[] = { "/goto-loader", "/rom-load" };
-    static httpd_uri_t options_uris[2];
+    static const char *cors_paths[] = { "/goto-loader", "/rom-load", "/type" };
+    static httpd_uri_t options_uris[3];
     for (size_t i = 0; i < sizeof(cors_paths) / sizeof(cors_paths[0]); i++) {
         options_uris[i].uri     = cors_paths[i];
         options_uris[i].method  = HTTP_OPTIONS;
@@ -389,6 +524,8 @@ void net_recovery_start(void)
     ESP_LOGI(TAG, "  Status       : curl http://<device-ip>:%d/", CONFIG_NET_RECOVERY_PORT);
     ESP_LOGI(TAG, "  Goto loader  : curl -X POST http://<device-ip>:%d/goto-loader", CONFIG_NET_RECOVERY_PORT);
     ESP_LOGI(TAG, "  ROM load (SD): curl -X POST \"http://<device-ip>:%d/rom-load?name=game.a26\" --data-binary @game.a26",
+             CONFIG_NET_RECOVERY_PORT);
+    ESP_LOGI(TAG, "  Keyboard     : curl -X POST http://<device-ip>:%d/type --data-binary \"{show}\"",
              CONFIG_NET_RECOVERY_PORT);
 }
 

@@ -42,4 +42,17 @@ void hid_handle_event(void);
 uint8_t hid_allocate_joystick(void);
 void hid_release_joystick(uint8_t idx);
 
+#ifdef ESP_PLATFORM
+// Synthesize keypresses for a plain-ASCII string over the same SPI keyboard
+// path a real USB/BLE keyboard uses, so firmware or a network client can
+// type into the core with no physical keyboard. While the OSD is open,
+// Return/Space select the highlighted entry instead.
+void hid_type_string(const char *str);
+
+// Drive the OSD menu the way F12 / cursor keys / Enter do on a real
+// keyboard. Case-insensitive commands: osd (toggle), show, hide, up, down,
+// left, right, select, pgup, pgdn. Returns false for an unknown command.
+bool hid_send_menu_command(const char *cmd);
+#endif
+
 #endif // HID_H
