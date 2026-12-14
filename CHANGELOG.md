@@ -48,6 +48,24 @@ This fork adds ESP32-S3 support for the [Papilio Retrocade](https://papilioworks
   if formatting fails or the response would be truncated.
 - Publish a complete 4 MB migration image for Loader provisioning compatibility.
 
+## [2.2.7] - 2026-12-13
+
+### Added
+- Network keyboard: `POST /type` on the Companion's HTTP port (3232) types text
+  and drives the OSD. Tokens: `{osd}` `{show}` `{hide}` `{up}` `{down}` `{left}`
+  `{right}` `{pgup}` `{pgdn}` `{select}` `{enter}` `{space}`; body 1-255 bytes.
+  C64 shifted digits (`!"#$%&'()`) type correctly. Each request is logged as
+  `NETKBD: <keys>`.
+- OSD debug log: the legacy (no-XML) menu used by C64Nano now logs what it
+  draws like the XML menu (`MNU: drawing`, `row`, `file` lines), and the
+  highlighted row is marked `[selected]`, so tools can follow the menu without
+  seeing the screen.
+
+### Known issues
+- On the C64 core, `/rom-load` tries to type `LOAD`/`RUN` after inserting a
+  disk or `.prg`, but it doesn't work yet (`RUN` is lost during a disk load; a
+  `.prg` is mounted as the floppy). Add `run=0` to skip it.
+
 ## [2.2.6] - 2026-12-12
 
 ### Fixed
