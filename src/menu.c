@@ -1038,9 +1038,10 @@ static char *menu_get_listentry(config_menu_entry_t *entry, int value) {
 }
 
 static void menu_draw_entry(config_menu_entry_t *entry, int row, bool selected) {
-  menu_debugf("row %d: %s '%s'", row,
+  menu_debugf("row %d: %s '%s'%s", row,
 	      config_menuentry_get_type_str(entry),
-	      menuentry_get_label(entry));
+	      menuentry_get_label(entry),
+	      selected ? " [selected]" : "");
 
   // all menu entries use some kind of label
   char *s = menuentry_get_label(entry);
@@ -1147,7 +1148,8 @@ void menu_draw(void) {
  
   if(menu_state->type == CONFIG_MENU_ENTRY_MENU) {
     // =============== draw a regular menu =================
-    menu_debugf("drawing '%s'", menu_state->menu->label);  
+    menu_debugf("drawing '%s'%s", menu_state->menu->label,
+                menu_state->selected == 0 ? " [title selected]" : "");
     
     // draw the title
     menu_draw_title(menu_state->menu->label, !menu_is_root(), menu_state->selected == 0);
@@ -1158,7 +1160,8 @@ void menu_draw(void) {
       menu_draw_entry(entry+i+menu_state->scroll, i, menu_state->selected == menu_state->scroll+i+1);    
   } else {
     // =============== draw a fileselector =================    
-    menu_debugf("drawing '%s'", menu_state->fsel->label);
+    menu_debugf("drawing '%s'%s", menu_state->fsel->label,
+                menu_state->selected == 0 ? " [title selected]" : "");
     
     menu_draw_title(menu_state->fsel->label, true, menu_state->selected == 0);
     menu_timer_enable(false);
@@ -1166,7 +1169,8 @@ void menu_draw(void) {
 
     // draw up to three entries
     for(int i=0;i<MENU_VISIBLE_ROWS && i<menu_state->dir->len-menu_state->scroll;i++) {
-      debugf("file %s", menu_state->dir->files[i+menu_state->scroll].name);
+      menu_debugf("file %s%s", menu_state->dir->files[i+menu_state->scroll].name,
+                  menu_state->selected == menu_state->scroll+i+1 ? " [selected]" : "");
 
       menu_fs_draw_entry(i, &menu_state->dir->files[i+menu_state->scroll]);
     }
