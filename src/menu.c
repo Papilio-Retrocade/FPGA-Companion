@@ -381,7 +381,19 @@ void u8g2_DrawStrT(u8g2_t *u8g2, u8g2_uint_t x, u8g2_uint_t y, const char *s) {
 
 // Draw menu title. Submenu titles are selectable and can be used to return to the
 // parent menu.
+// Copy one field of a legacy menu string (terminated by ',', ';', '|' or
+// NUL) into dst, for the OSD debug log.
+static void menu_legacy_field(char *dst, size_t size, const char *s) {
+  size_t i = 0;
+  if(s) while(s[i] && !strchr(",;|", s[i]) && i < size - 1) { dst[i] = s[i]; i++; }
+  dst[i] = '\0';
+}
+
 static void menu_legacy_draw_title(const char *s) {
+  char title[32];
+  menu_legacy_field(title, sizeof(title), menu_get_str(s, 0));
+  menu_debugf("drawing '%s'%s", title, menu.entry == 0 ? " [title selected]" : "");
+
   int x = 1;
 #ifdef ESP_PLATFORM
   char usb_status[24], wifi_status[24], ip_address[16];
@@ -454,6 +466,19 @@ static void menu_legacy_draw_entry(int y, const char *s) {
   
   if(y+menu.offset == menu.entry)
     u8g2_DrawButtonFrame(&u8g2, hl_x, ypos, U8G2_BTN_INV, hl_w, 1, 1);
+
+  // Same shape as the XML menu's "row n: <type> '<label>'" log line. Rows
+  // past the visible area are drawn off-screen; log them as [below] so a
+  // remote reader sees the rest of the menu.
+  char label[32], value[24] = "";
+  menu_legacy_field(label, sizeof(label), buf);
+  if(s[0] == 'L')
+    menu_legacy_field(value, sizeof(value),
+		      menu_get_substr(s, MENU_ENTRY_INDEX_OPTIONS, menu_legacy_variable_get(s)));
+  menu_debugf("row %d: %c '%s'%s%s%s%s%s", y - 1, s[0], label,
+	      value[0] ? " = '" : "", value, value[0] ? "'" : "",
+	      (y+menu.offset == menu.entry) ? " [selected]" : "",
+	      (y > MENU_VISIBLE_ROWS) ? " [below]" : "");
 }
 
 #define FS_ICON_WIDTH 10
@@ -628,8 +653,11 @@ static void menu_fileselector(int event) {
     menu.fs_scroll_entry = NULL;  // assume no scrolling needed
     menu_timer_enable(false);
     
-    for(int i=0;i<((dir->len<MENU_VISIBLE_ROWS)?dir->len:MENU_VISIBLE_ROWS);i++)
+    for(int i=0;i<((dir->len<MENU_VISIBLE_ROWS)?dir->len:MENU_VISIBLE_ROWS);i++) {
+      menu_debugf("file %s%s", dir->files[i+menu.offset].name,
+		  (i+menu.offset+1 == menu.entry) ? " [selected]" : "");
       menu_fs_draw_entry(i, &(dir->files[i+menu.offset]));
+    }
   } else if(event == FSEL_SELECT) {
 
     if(!menu.entry)
