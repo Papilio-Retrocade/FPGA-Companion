@@ -128,9 +128,12 @@ static bool ascii_to_hid(char c, uint8_t *code, bool *shift) {
     case '=':             *code = 0x2E; return true;
     case ';':             *code = 0x34; return true;  // C64 ';' via PC ' key position
     case ':':             *code = 0x33; return true;  // C64 ':' via PC ; key position
-    case '"':  *code = 0x1F; *shift = true; return true;  // shift+2, like a real C64
     case '*':  *code = 0x30; return true;                 // C64 '*' via PC ] key position
   }
+  // C64 shifted digits: Shift+1..9 type ! " # $ % & ' ( ) (e.g. LOAD"$",8)
+  static const char shifted_digits[] = "!\"#$%&'()";
+  const char *d = strchr(shifted_digits, c);
+  if(c && d) { *code = 0x1E + (d - shifted_digits); *shift = true; return true; }
   return false;
 }
 
