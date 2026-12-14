@@ -264,6 +264,14 @@ static char *cwd[MAX_DRIVES];
 static char *image_name[MAX_DRIVES];
 static int lba_offset[MAX_DRIVES];  // sectors to skip at start of file (copier header)
 
+// sector requests served per drive; lets callers tell when a core's drive
+// has gone quiet (e.g. a C64 LOAD has finished)
+static volatile unsigned long read_count[MAX_DRIVES];
+
+unsigned long sdc_get_read_count(int drive) {
+  return (drive >= 0 && drive < MAX_DRIVES) ? read_count[drive] : 0;
+}
+
 void sdc_set_default(int drive, const char *name) {
   sdc_debugf("set default %d: %s", drive, name);
   
@@ -350,6 +358,7 @@ int sdc_handle_event(void) {
 #endif
     
     sdc_debugf("drive %d lba %lu = %lu", drive, rsector, dsector);
+    read_count[drive]++;
 
     // send sector number to core, so it can read or write the right
     // sector from/to its local sd card
