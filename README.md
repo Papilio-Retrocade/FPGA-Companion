@@ -75,12 +75,12 @@ disadvantages.
 
 ## Papilio Retrocade release
 
-The Papilio Retrocade ESP32-S3 release is `v2.2.7`. In this release the
+The Papilio Retrocade ESP32-S3 release is `v2.2.8`. In this release the
 Companion is an OTA application only; flashing, FPGA programming, and recovery
 are provided by the [Papilio ESP Bootloader](https://github.com/Papilio-Labs/papilio-esp-bootloader).
 
 Boards using the pre-Phase-6 layout must first be migrated once with the
-`papilio-migration-v2.2.7-merged.bin` image from the release package. It bundles
+`papilio-migration-v2.2.8-merged.bin` image from the release package. It bundles
 Papilio ESP Bootloader v0.1.4, which adds read/write access to the FPGA flash
 data area (for files such as the C64 drive ROMs). After
 migration, install Companion updates through the bootloader-managed `ota_0`

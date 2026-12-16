@@ -48,6 +48,19 @@ This fork adds ESP32-S3 support for the [Papilio Retrocade](https://papilioworks
   if formatting fails or the response would be truncated.
 - Publish a complete 4 MB migration image for Loader provisioning compatibility.
 
+## [2.2.8] - 2026-12-15
+
+### Fixed
+- C64 auto-run after `/rom-load` (a known issue in 2.2.7). On the C64 core each
+  file now goes into the core's own slot instead of always drive 0: `.d64` and
+  `.g64` into the floppy, `.crt` into the cartridge slot, `.prg` into the PRG
+  slot. A disk gets `LOAD"*",8,1`, then `RUN` once the drive's SD reads have
+  started and stopped; a `.prg` (injected into RAM by the core) gets `RUN` once
+  those reads stop; a cartridge starts by itself. The wait runs in the
+  background, so the HTTP reply returns at once. Replies say "Disk inserted",
+  "Program loaded" or "Cartridge inserted". `run=0` still types nothing. Other
+  cores are unchanged.
+
 ## [2.2.7] - 2026-12-13
 
 ### Added
