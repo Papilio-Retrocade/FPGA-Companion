@@ -107,9 +107,10 @@ static esp_err_t handle_status(httpd_req_t *req)
         "  Reboot into the loader:\r\n"
         "    curl -X POST http://<device-ip>:%d/goto-loader\r\n"
         "\r\n"
-        "  Load a ROM/cart/disk image onto the SD card and hot-insert it (drive 0):\r\n"
+        "  Load a ROM/cart/disk image onto the SD card and hot-insert it:\r\n"
         "    curl -X POST \"http://<device-ip>:%d/rom-load?name=game.a26\" --data-binary @game.a26\r\n"
-        "    (C64 .d64/.g64/.prg: LOAD/RUN is auto-typed after insert; add &run=0 to skip)\r\n"
+        "    (C64: .d64/.g64 go to the floppy and LOAD\"*\",8,1 + RUN are typed; .prg is\r\n"
+        "     loaded into memory and RUN typed; .crt starts by itself. &run=0 types nothing)\r\n"
         "\r\n"
         "  Type keys / drive the OSD (network keyboard):\r\n"
         "    curl -X POST http://<device-ip>:%d/type --data-binary \"{show}{down}{select}\"\r\n"
@@ -171,10 +172,15 @@ static esp_err_t handle_goto_loader(httpd_req_t *req)
  * POST /rom-load?name=<filename>[&location=root|roms][&insert=0]
  *
  * Uploads a ROM/cart/disk image to /roms/<filename> by default, or to the
- * SD-card root when location=root, then optionally hot-inserts it into drive
- * 0 via sdc_image_open() -- exactly what the OSD file browser does when a user
+ * SD-card root when location=root, then optionally hot-inserts it via
+ * sdc_image_open() -- exactly what the OSD file browser does when a user
  * picks a file. Works on every core that reads images from the SD card. Pass
  * ?insert=0 to upload without mounting.
+ *
+ * Images go into drive 0, except on the C64 core, where the extension picks
+ * the core's slot (.d64/.g64 floppy, .crt cartridge, .prg program) and the
+ * game is started: LOAD"*",8,1 + RUN for a disk, RUN for a program, nothing
+ * for a cartridge (it starts itself). Pass ?run=0 to type nothing.
  *
  * Usage:
  *   curl -X POST "http://<device-ip>:3232/rom-load?name=frogger.a26" --data-binary @frogger.a26
@@ -183,6 +189,137 @@ static esp_err_t handle_goto_loader(httpd_req_t *req)
 
 #define ROM_LOAD_MAX_SIZE (1024 * 1024) /* 1 MB cap -- covers every cart/disk-style core */
 #define ROM_LOAD_DRIVE    0             /* cartridge/ROM slot for A2600/NES/SNES */
+
+/* C64Nano image slots, as numbered by the core (loader_sd_card.sv):
+ * 0 c1541 floppy, 1 CRT, 2 PRG, 3 BIN, 4 TAP, 5 FLT */
+#define C64_DRIVE_FLOPPY  0
+#define C64_DRIVE_CRT     1
+#define C64_DRIVE_PRG     2
+
+typedef enum { ROM_KIND_OTHER, ROM_KIND_C64_DISK, ROM_KIND_C64_PRG, ROM_KIND_C64_CRT } rom_kind_t;
+
+static rom_kind_t rom_load_kind(const char *name)
+{
+    if (core_id != CORE_ID_C64) return ROM_KIND_OTHER;
+    const char *ext = strrchr(name, '.');
+    if (!ext) return ROM_KIND_OTHER;
+    if (!strcasecmp(ext, ".d64") || !strcasecmp(ext, ".g64")) return ROM_KIND_C64_DISK;
+    if (!strcasecmp(ext, ".prg")) return ROM_KIND_C64_PRG;
+    if (!strcasecmp(ext, ".crt")) return ROM_KIND_C64_CRT;
+    return ROM_KIND_OTHER;
+}
+
+static int rom_load_drive(rom_kind_t kind)
+{
+    switch (kind) {
+    case ROM_KIND_C64_PRG: return C64_DRIVE_PRG;
+    case ROM_KIND_C64_CRT: return C64_DRIVE_CRT;
+    case ROM_KIND_C64_DISK: return C64_DRIVE_FLOPPY;
+    default: return ROM_LOAD_DRIVE;
+    }
+}
+
+/* -------------------------------------------------------------------------
+ * C64 auto-run. Keys typed while the C64 is loading are lost, so RUN is only
+ * typed once the core's drive has gone quiet: its SD sector requests (counted
+ * by sdc_get_read_count()) must have started and then stopped. The quiet
+ * window adapts to the load: twice the longest gap seen between reads (the
+ * drive ROM's speed sets the gap), at least AUTORUN_QUIET_MIN_MS and at most
+ * AUTORUN_QUIET_MAX_MS. Runs in its own task so the HTTP reply returns at once.
+ * ------------------------------------------------------------------------- */
+
+#define AUTORUN_POLL_MS        100
+#define AUTORUN_START_MS       15000   /* reads must start within this */
+#define AUTORUN_LIMIT_MS       300000  /* give up on a load longer than this */
+#define AUTORUN_QUIET_MIN_MS   1500
+#define AUTORUN_QUIET_MAX_MS   8000
+
+typedef struct {
+    rom_kind_t kind;
+    int        drive;
+    unsigned long reads_before;  /* read count before the insert */
+} autorun_job_t;
+
+static volatile bool autorun_busy = false;
+
+static void autorun_task(void *arg)
+{
+    autorun_job_t job = *(autorun_job_t *)arg;
+    free(arg);
+
+    if (job.kind == ROM_KIND_C64_DISK) {
+        vTaskDelay(pdMS_TO_TICKS(300));  /* let the core settle after insert */
+        ESP_LOGI(TAG, "NETKBD: auto-type LOAD\"*\",8,1");
+        hid_type_string("LOAD\"*\",8,1\r");
+        /* The drive reads a few sectors as soon as a disk is inserted; only
+         * count the reads the LOAD itself causes. */
+        job.reads_before = sdc_get_read_count(job.drive);
+    }
+
+    unsigned long last = job.reads_before;
+    int  elapsed = 0, since_read = 0, longest_gap = 0;
+    bool started = false;
+    const char *outcome = NULL;
+
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(AUTORUN_POLL_MS));
+        elapsed += AUTORUN_POLL_MS;
+        unsigned long now = sdc_get_read_count(job.drive);
+        if (now != last) {
+            if (started && since_read > longest_gap) longest_gap = since_read;
+            started = true;
+            since_read = 0;
+            last = now;
+        } else {
+            since_read += AUTORUN_POLL_MS;
+        }
+
+        int quiet = 2 * longest_gap;
+        if (quiet < AUTORUN_QUIET_MIN_MS) quiet = AUTORUN_QUIET_MIN_MS;
+        if (quiet > AUTORUN_QUIET_MAX_MS) quiet = AUTORUN_QUIET_MAX_MS;
+
+        if (started && since_read >= quiet) break;
+        if (!started && elapsed >= AUTORUN_START_MS) { outcome = "drive never started reading"; break; }
+        if (elapsed >= AUTORUN_LIMIT_MS) { outcome = "load still running at time limit"; break; }
+    }
+
+    if (!outcome && osd_is_visible())
+        outcome = "OSD is open";
+
+    if (outcome) {
+        ESP_LOGW(TAG, "auto-run: RUN not typed (%s, %d ms, %lu reads)",
+                 outcome, elapsed, last - job.reads_before);
+    } else {
+        ESP_LOGI(TAG, "NETKBD: auto-type RUN (drive %d quiet; %lu reads, longest gap %d ms, %d ms)",
+                 job.drive, last - job.reads_before, longest_gap, elapsed);
+        hid_type_string("RUN\r");
+    }
+
+    autorun_busy = false;
+    vTaskDelete(NULL);
+}
+
+/* Returns true if the auto-run task was started. */
+static bool autorun_start(rom_kind_t kind, int drive, unsigned long reads_before)
+{
+    if (autorun_busy) {
+        ESP_LOGW(TAG, "auto-run already in progress; not starting another");
+        return false;
+    }
+    autorun_job_t *job = malloc(sizeof(*job));
+    if (!job) return false;
+    job->kind = kind;
+    job->drive = drive;
+    job->reads_before = reads_before;
+    autorun_busy = true;
+    if (xTaskCreate(autorun_task, "c64_autorun", 4096, job, 5, NULL) != pdPASS) {
+        free(job);
+        autorun_busy = false;
+        ESP_LOGE(TAG, "auto-run task create failed");
+        return false;
+    }
+    return true;
+}
 #define ROM_LOAD_DIR      CARD_MOUNTPOINT "/roms"
 #define ROM_LOAD_RECV_BUF 4096
 
@@ -232,7 +369,7 @@ static esp_err_t handle_rom_load(httpd_req_t *req)
     if (httpd_query_key_value(query, "insert", insert_str, sizeof(insert_str)) == ESP_OK)
         do_insert = (strcmp(insert_str, "0") != 0);
 
-    /* Auto-type LOAD/RUN after a successful C64 disk/PRG insert unless ?run=0 */
+    /* Auto-run after a successful C64 disk/PRG insert unless ?run=0 */
     char run_str[8] = {0};
     bool do_run     = true;
     if (httpd_query_key_value(query, "run", run_str, sizeof(run_str)) == ESP_OK)
@@ -318,13 +455,16 @@ static esp_err_t handle_rom_load(httpd_req_t *req)
 
     ESP_LOGI(TAG, "ROM write complete: %d bytes -> %s", written, path);
 
+    rom_kind_t kind  = rom_load_kind(name);
+    int        drive = rom_load_drive(kind);
     bool osd_open = osd_is_visible();
     bool inserted = false;
+    unsigned long reads_before = sdc_get_read_count(drive);
     if (do_insert && !osd_open) {
         /* Select the uploaded file's directory before opening it, as the OSD
          * file browser does when a user picks a file. */
-        sdc_set_default(ROM_LOAD_DRIVE, path);
-        if (sdc_image_open(ROM_LOAD_DRIVE, name) == 0) {
+        sdc_set_default(drive, path);
+        if (sdc_image_open(drive, name) == 0) {
             inserted = true;
         } else {
             ESP_LOGE(TAG, "sdc_image_open failed for %s", path);
@@ -333,30 +473,26 @@ static esp_err_t handle_rom_load(httpd_req_t *req)
         ESP_LOGW(TAG, "OSD is open -- file saved but skipping hot-insert to avoid a race");
     }
 
-    /* Mounting a C64 disk/PRG only makes it visible to the core: BASIC still
-     * needs LOAD"*",8,1 + RUN typed at the prompt (a PRG skips to RUN because
-     * the core's loader injects it into RAM, see loader_sd_card.sv's
-     * inj_meminit). Type it over the SPI keyboard path, so no physical
-     * keyboard is needed. */
-    bool autotyped = false;
-    if (inserted && do_run && core_id == CORE_ID_C64) {
-        const char *ext = strrchr(name, '.');
-        if (ext && !strcasecmp(ext, ".prg")) {
-            vTaskDelay(pdMS_TO_TICKS(300));  /* let the core settle after insert */
-            ESP_LOGI(TAG, "NETKBD: auto-type RUN");
-            hid_type_string("RUN\r");
-            autotyped = true;
-        } else if (ext && (!strcasecmp(ext, ".d64") || !strcasecmp(ext, ".g64"))) {
-            vTaskDelay(pdMS_TO_TICKS(300));
-            ESP_LOGI(TAG, "NETKBD: auto-type LOAD\"*\",8,1 + RUN");
-            hid_type_string("LOAD\"*\",8,1\rRUN\r");
-            autotyped = true;
-        }
-    }
+    /* Mounting a C64 disk only makes it visible to the core: BASIC still
+     * needs LOAD"*",8,1 + RUN. A PRG in the PRG slot is injected into RAM by
+     * the core (loader_sd_card.sv's inj_meminit), so it only needs RUN. A
+     * cartridge starts by itself. Typing goes over the SPI keyboard path, so
+     * no physical keyboard is needed. */
+    bool autorun = false;
+    if (inserted && do_run && (kind == ROM_KIND_C64_DISK || kind == ROM_KIND_C64_PRG))
+        autorun = autorun_start(kind, drive, reads_before);
+
+    const char *inserted_msg =
+        kind == ROM_KIND_C64_DISK ? (autorun ? "Disk inserted; LOAD\"*\",8,1 typed, RUN follows when the drive goes quiet."
+                                             : "Disk inserted.") :
+        kind == ROM_KIND_C64_PRG  ? (autorun ? "Program loaded; RUN follows when the load finishes."
+                                             : "Program loaded.") :
+        kind == ROM_KIND_C64_CRT  ? "Cartridge inserted." :
+                                    "Cartridge inserted.";
 
     const char *status_msg =
              !do_insert ? "Upload only (insert=0), not mounted." :
-             inserted   ? (autotyped ? "Cartridge inserted, LOAD/RUN auto-typed." : "Cartridge inserted.") :
+             inserted   ? inserted_msg :
              osd_open   ? "OSD is open; file saved but not mounted." :
                           "Mount failed (core not ready?); file saved.";
     char resp[sizeof(path) + 128];

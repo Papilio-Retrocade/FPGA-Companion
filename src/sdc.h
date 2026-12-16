@@ -32,6 +32,7 @@ void sdc_unlock(void);
 char *sdc_get_image_name(int drive);
 char *sdc_get_cwd(int drive);
 void sdc_set_default(int drive, const char *name);
+unsigned long sdc_get_read_count(int drive);
 void sdc_mount_defaults(void);
 #ifdef ESP_PLATFORM
 void sdc_load_core(char *fname);
