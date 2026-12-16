@@ -11,6 +11,7 @@
 #include <string.h>
 
 #include "sdc.h"
+#include "core.h"
 #include "sysctrl.h"
 
 #ifdef ESP_PLATFORM
@@ -560,9 +561,13 @@ int sdc_image_open(int drive, char *name) {
   while(*ext != '.' && ext != name) ext--;  // skip to last '.' (or begin)
   if(*ext == '.') ext++;                    // ext starts after '.'
   
-  // detect 512-byte copier header (SMC, SMD): file_size % 1024 == 512
+  // detect 512-byte copier header (SMC, SMD): file_size % 1024 == 512.
+  // Only for the cores with built-in menus: cores bringing their own XML menu
+  // (e.g. NanoApple2) get the file unchanged. An Apple II .nib is 35 * 6656 =
+  // 232960 bytes, which matches the test, and stripping 512 bytes from it
+  // shifts every track.
   unsigned long obj_size = fil[drive].obj.objsize;
-  if (obj_size % 1024 == 512) {
+  if (obj_size % 1024 == 512 && core_has_legacy_menu()) {
     sdc_debugf("drive %d: stripping 512-byte copier header", drive);
     lba_offset[drive] = 1;
     obj_size -= 512;
