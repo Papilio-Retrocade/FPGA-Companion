@@ -44,5 +44,6 @@ void sys_set_suppress_reset(bool suppress);
 void sys_run_action(config_action_t *);
 void sys_run_action_by_name(char *);
 const char *sys_get_config_name(void);
+char *sys_get_config(void);   // menu XML read from the core, or NULL
 
 #endif // SYS_CTRL_H

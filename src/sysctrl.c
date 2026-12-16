@@ -16,6 +16,7 @@
 #include "debug.h"
 #include "config.h"
 #include "mcu_hw.h"
+#include "puff.h"
 
 unsigned char core_id = 0;
 
@@ -40,6 +41,9 @@ const char *sys_get_config_name(void) {
     CARD_MOUNTPOINT "/snes.xml",
     CARD_MOUNTPOINT "/nes.xml"
   };
+  // core IDs past the table (e.g. cores that carry their own XML menu)
+  // use the generic name instead of reading past the end of the table
+  if(core_id >= sizeof(config_xml)/sizeof(config_xml[0])) return config_xml[0];
   return config_xml[core_id];
 }
 
@@ -232,3 +236,109 @@ void sys_run_action_by_name(char *name) {
   config_action_t *action = config_get_action(name);
   if(action) sys_run_action(action);
 }
+
+// Read the menu XML (plain or gzip) that a core carries in its sysctrl.v
+// (SPI_SYS_READ_CFG). Ported unchanged from MiSTle-Dev FPGA-Companion fe86adb.
+// this modfied version of puff takes an input function top read data
+static unsigned char puff_get_byte(void) {
+  return mcu_hw_spi_tx_u08(0);
+}
+
+char *sys_get_config(void) {
+  char *ret = NULL;
+  // (try to) read xml directly from core
+
+  // read the xml two times, one time to determine
+  // the size and a second time to actually read it
+  
+  sys_begin(SPI_SYS_READ_CFG);
+  mcu_hw_spi_tx_u08(0);
+
+  char c = mcu_hw_spi_tx_u08(0);
+  debugf("config[0] = %02x", c&0xff);
+  
+  // any valid XML starts with the character '<'. Older
+  // cores not supporting built-in configs won't return that
+  unsigned int len = 0;  
+  if(c == '<') {
+    for(len=0;len < 8191 && c;len++)
+      c = mcu_hw_spi_tx_u08(0);
+
+    mcu_hw_spi_end();  
+
+    sys_debugf("core xml config size: %d", len);
+    if(len < 100) return NULL;
+    
+    // allocate enough space
+    ret = pvPortMalloc(len+1);
+    
+    // and read the data into the buffer
+    sys_begin(SPI_SYS_READ_CFG);
+    mcu_hw_spi_tx_u08(0);
+    
+    unsigned int i;
+    for(i=0;i<len;i++) ret[i] = mcu_hw_spi_tx_u08(0);
+    ret[i] = '\0';
+    
+    mcu_hw_spi_end();
+
+    return ret;
+  }
+  
+  else if(c == 0x1f) {
+    // skip over gzip header
+    int id1 = mcu_hw_spi_tx_u08(0);    // second id byte
+    int method = mcu_hw_spi_tx_u08(0); // compression method
+    int flags  = mcu_hw_spi_tx_u08(0); // file flags
+
+    // check a few more header fields. We only accept flag 8 which
+    // is "filename"
+    if((id1 != 0x8b)||(method != 8)||(flags & ~8)) {
+      sys_debugf("Unexpected GZIP header %02x/%02x/%02x", id1, method, flags);
+      mcu_hw_spi_end();
+      return NULL;
+    }
+
+    // skip remaining six gzip header fields
+    for(int i=0;i<6;i++) mcu_hw_spi_tx_u08(0);
+
+    // skip filename if present
+    if(flags & 8) while(mcu_hw_spi_tx_u08(0));
+    
+    // first run to determine uncompressed size
+    unsigned long dstlen = 0, srclen = 65536;
+    int ret = puff(NULL, &dstlen, puff_get_byte, &srclen);
+    mcu_hw_spi_end();
+
+    if(ret) {
+      sys_debugf("Config gzip puff failed");
+      return NULL;
+    }
+
+    // second run to actually read and uncompress
+    sys_debugf("Malloc %ld bytes config memory", dstlen+1);
+    unsigned char *dst = pvPortMalloc(dstlen+1);  // plus one byte for string termination
+
+    sys_begin(SPI_SYS_READ_CFG);
+    mcu_hw_spi_tx_u08(0);
+
+    // again, skip header (this time we already know the flags)
+    for(int i=0;i<10;i++) mcu_hw_spi_tx_u08(0);
+
+    // and again, skip filename if present
+    if(flags & 8) while(mcu_hw_spi_tx_u08(0));
+    
+    // first run to determine uncompressed size
+    srclen = 65536;
+    ret = puff(dst, &dstlen, puff_get_byte, &srclen);
+    mcu_hw_spi_end();
+
+    // terminate the config string
+    dst[dstlen] = '\0';
+
+    return (char*)dst;
+  }
+  
+  return NULL;
+}
+

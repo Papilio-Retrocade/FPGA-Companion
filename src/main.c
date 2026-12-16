@@ -54,7 +54,21 @@ static void com_task(__attribute__((unused)) void *p ) {
       f_close(&fil);
 
       config_dump();
-    } 
+    } else {
+      // no XML on SD card, try to load the menu the core carries itself
+      // (e.g. NanoApple2's apple2_xml.hex; ported from MiSTle FPGA-Companion).
+      // Only for cores without a built-in legacy menu: the C64, 2600, ...
+      // cores don't implement SPI_SYS_READ_CFG, so they keep v2.2.8 behaviour.
+      char *cfg_str = core_has_legacy_menu() ? NULL : sys_get_config();
+      if(cfg_str) {
+	debugf("Loading XML config from core");
+	config_init();
+	char *c = cfg_str;
+	while(*c) xml_parse(*c++);
+	config_dump();
+      } else
+	debugf("No XML config, neither on sd card nor in core");
+    }
 
     // process any pending interrupt. Filter out irq 1 which is the
     // FPGA cold boot event which we ignore since we just booted outselves

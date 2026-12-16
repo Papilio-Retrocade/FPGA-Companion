@@ -15,6 +15,7 @@
 #define SPI_SYS_BUTTONS   3
 #define SPI_SYS_SETVAL    4
 #define SPI_SYS_IRQ_CTRL  5
+#define SPI_SYS_READ_CFG  8   // read the menu XML from the core (MiSTle protocol)
 
 #define SPI_TARGET_HID    1   // human interface devices
 #define SPI_HID_STATUS    0

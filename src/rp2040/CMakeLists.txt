@@ -25,6 +25,7 @@ add_executable(${PROJECT}
         ../main.c
         mcu_hw.c
 	../sysctrl.c
+	../puff.c
 	../hidparser.c
 	../hid.c
 	../sdc.c
