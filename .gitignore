@@ -66,3 +66,4 @@ src/esp32/*.log
 release_v*/
 
 test_bins/*
+src/esp32/build_dbg/*
