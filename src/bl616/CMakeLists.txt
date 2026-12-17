@@ -24,6 +24,7 @@ target_sources(app PRIVATE
    	../sdc.c
    	../osd_u8g2.c
    	../sysctrl.c
+   	../puff.c
    	../config.c
    	../xml.c
 )

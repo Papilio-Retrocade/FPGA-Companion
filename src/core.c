@@ -13,6 +13,23 @@
 #include "sysctrl.h"    // for core_id
 #include "debug.h"
 
+// Cores Companion has built-in (legacy) menus and keymaps for. Any other core
+// (e.g. NanoApple2, core ID 0) brings its own menu XML and gets raw keys.
+bool core_has_legacy_menu(void) {
+  return core_id == CORE_ID_ATARI_ST || core_id == CORE_ID_C64 ||
+    core_id == CORE_ID_VIC20 || core_id == CORE_ID_AMIGA ||
+    core_id == CORE_ID_ATARI_2600 || core_id == CORE_ID_SNES ||
+    core_id == CORE_ID_NES;
+}
+
+// Fallback for a core with neither a built-in menu nor menu XML: a minimal
+// menu instead of NULL (v2.2.8 dereferenced NULL here and panicked).
+static const char core_unknown_main_form[] =
+  "Unknown core,;"
+  "B,Reset,R;";
+static const char *core_unknown_forms[] = { core_unknown_main_form };
+static menu_legacy_variable_t core_unknown_variables[] = { { '\0', { 0 } } };
+
 void core_set_default_images(void) {
   debugf("Setting core specific defaults");
   const char **images = NULL;
@@ -55,8 +72,9 @@ uint8_t core_map_key(uint8_t code) {
   if(core_id == CORE_ID_NES)
     return core_nes_keymap[code];
 
-  debugf("%s: unsupported core %d", __func__, core_id);
-  return 0;
+  // other cores: raw HID usage code (MiSTle passthrough). 7 bits, as the
+  // cores decode usb_kbd[6:0] (NanoApple2 needs the numpad codes 0x5a-0x63)
+  return code & 0x7f;
 }
 
 uint8_t core_map_modifier_key(uint8_t code) {
@@ -75,8 +93,8 @@ uint8_t core_map_modifier_key(uint8_t code) {
   if(core_id == CORE_ID_NES)
     return core_nes_modifier[code];
 
-  debugf("%s: unsupported core %d", __func__, core_id);
-  return 0;
+  // other cores: modifier bit n is key code 0x68+n (MiSTle passthrough)
+  return (code < 8) ? (0x68 + code) : 0;
 }
 
 const char **core_get_forms(void) {
@@ -95,8 +113,8 @@ const char **core_get_forms(void) {
   if(core_id == CORE_ID_NES)
     return core_nes_forms;
 
-  debugf("%s: unsupported core %d", __func__, core_id);
-  return NULL;
+  debugf("%s: no built-in menu for core %d", __func__, core_id);
+  return core_unknown_forms;
 }
 
 menu_legacy_variable_t *core_get_variables(void) {
@@ -115,6 +133,6 @@ menu_legacy_variable_t *core_get_variables(void) {
   if(core_id == CORE_ID_NES)
     return core_nes_variables;
 
-  debugf("%s: unsupported core %d", __func__, core_id);
-  return NULL;
+  debugf("%s: no built-in menu for core %d", __func__, core_id);
+  return core_unknown_variables;
 }

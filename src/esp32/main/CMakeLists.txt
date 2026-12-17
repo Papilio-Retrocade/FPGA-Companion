@@ -5,6 +5,7 @@ idf_component_register(SRCS
 	"../../hid.c"
 	"../../hidparser.c"
 	"../../sysctrl.c"
+	"../../puff.c"
 	"../../sdc.c"
 	"../../menu.c"
 	"../../osd_u8g2.c"
