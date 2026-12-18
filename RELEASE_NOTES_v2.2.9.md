@@ -45,10 +45,9 @@ reset or panic). HDMI was not watched for the C64 and A2600 cores:
   (Dec 16) on HDMI: DOS 3.3 boots and the Oregon Trail disk runs.
 
 The exact `fpga_companion-v2.2.9.bin` was then installed into `ota_1` with the
-loader and booted (`PAPILIO_APP version=v2.2.9`). With a core-ID-0 core running
-(an SNES core, menu read from the core) it drew the menu and did not panic. The
-C64, A2600 and NanoApple2 checks above ran on build `v2.2.8-2-gfdc6c95`, which
-has the same source tree as this release; they were not repeated on the final
-binary because another session was using the board.
+loader and booted (`PAPILIO_APP version=v2.2.9`). The three checks above were
+repeated on it (C64Nano, A2600Nano, NanoApple2: core ID or menu title correct, no
+panic or reboot), and it also drew a core-supplied menu for an SNES core
+(core ID 0) without a panic.
 
 Not tested: Bluetooth, mouse, HDD images, and cores other than the three above.
