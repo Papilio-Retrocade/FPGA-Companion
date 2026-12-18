@@ -20,6 +20,14 @@ This fork adds ESP32-S3 support for the [Papilio Retrocade](https://papilioworks
 - OSD opens when no supported keyboard or controller is connected, hides when
   one connects, and reopens when the last supported input disconnects.
 
+## [2.2.9] - 2026-12-17
+
+### Added
+- Menu XML read from the core for cores without a built-in menu (NanoApple2); raw HID key passthrough for cores without a keymap.
+
+### Fixed
+- Boot panic with core ID 0 cores; 512 bytes cut from `.nib` images.
+
 ## [2.2.2] - 2026-11-16
 
 ### Fixed
