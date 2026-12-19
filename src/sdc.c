@@ -358,7 +358,8 @@ int sdc_handle_event(void) {
     unsigned long dsector = clst2sect(clmt_clust(&fil[drive], esector*512)) + esector%fs.csize;
 #endif
     
-    sdc_debugf("drive %d lba %lu = %lu", drive, rsector, dsector);
+    // per-sector log disabled: over the WiFi UDP log it slows disk access badly
+    // sdc_debugf("drive %d lba %lu = %lu", drive, rsector, dsector);
     read_count[drive]++;
 
     // send sector number to core, so it can read or write the right
