@@ -120,7 +120,7 @@ int sdc_write_sector(unsigned long sector, const unsigned char *buffer) {
 #endif
 
 static SDC_RESULT sdc_read(BYTE *buff, LBA_t sector, UINT count) {
-  sdc_debugf("sdc_read(%p,%lu,%u)", buff, sector, count);  
+  // sdc_debugf("sdc_read(%p,%lu,%u)", buff, sector, count);  
   // fatfs issues multi-sector transfers for large reads; transfer every sector
   for(UINT i=0;i<count;i++)
     sdc_read_sector(sector+i, buff+512*i);
@@ -128,7 +128,7 @@ static SDC_RESULT sdc_read(BYTE *buff, LBA_t sector, UINT count) {
 }
 
 static SDC_RESULT sdc_write(const BYTE *buff, LBA_t sector, UINT count) {
-  sdc_debugf("sdc_write(%p,%lu,%u)", buff, sector, count);  
+  // sdc_debugf("sdc_write(%p,%lu,%u)", buff, sector, count);  
   // fatfs issues multi-sector transfers for large writes; transfer every sector
   for(UINT i=0;i<count;i++)
     sdc_write_sector(sector+i, buff+512*i);
@@ -136,7 +136,7 @@ static SDC_RESULT sdc_write(const BYTE *buff, LBA_t sector, UINT count) {
 }
 
 static SDC_RESULT sdc_ioctl(BYTE cmd, void *buff) {
-  sdc_debugf("sdc_ioctl(%d,%p)", cmd, buff);
+  // sdc_debugf("sdc_ioctl(%d,%p)", cmd, buff);
 
   switch(cmd) {
   case GET_SECTOR_SIZE:
@@ -358,7 +358,8 @@ int sdc_handle_event(void) {
     unsigned long dsector = clst2sect(clmt_clust(&fil[drive], esector*512)) + esector%fs.csize;
 #endif
     
-    sdc_debugf("drive %d lba %lu = %lu", drive, rsector, dsector);
+    // per-sector log disabled: over the WiFi UDP log it slows disk access badly
+    // sdc_debugf("drive %d lba %lu = %lu", drive, rsector, dsector);
     read_count[drive]++;
 
     // send sector number to core, so it can read or write the right
