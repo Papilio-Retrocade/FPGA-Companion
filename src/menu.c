@@ -547,12 +547,17 @@ static void menu_fs_draw_entry(int row, sdc_dir_entry_t *entry) {
   static const unsigned char up_icon[] =     { 0x04,0x0e,0x1f,0x0e,0xfe,0xfe,0xfe,0x00 };
   static const unsigned char empty_icon[] =  { 0xc3,0xe7,0x7e,0x3c,0x3c,0x7e,0xe7,0xc3 };
   
-  char str[strlen(entry->name)+1];
-  int y =  MENU_LINE_Y + MENU_ENTRY_H * (row+1);
-
   // ignore leading / used by special entries
-  if(entry->name[0] == '/') strcpy(str, entry->name+1);
-  else                      strcpy(str, entry->name);
+  const char *label = (entry->name[0] == '/') ? entry->name+1 : entry->name;
+
+  // image selectors may name their "no image" entry
+  if(cfg && menu_state && menu_state->type == CONFIG_MENU_ENTRY_FILESELECTOR &&
+     entry->name[0] == '/' && menu_state->fsel->none_str)
+    label = menu_state->fsel->none_str;
+
+  char str[strlen(label)+1];
+  int y =  MENU_LINE_Y + MENU_ENTRY_H * (row+1);
+  strcpy(str, label);
   
   int width = u8g2_GetDisplayWidth(&u8g2);
   
@@ -1045,6 +1050,8 @@ static char *menuentry_get_label(config_menu_entry_t *entry) {
     return entry->list->label;
   if(entry->type == CONFIG_MENU_ENTRY_BUTTON)
     return entry->button->label;
+  if(entry->type == CONFIG_MENU_ENTRY_IMAGE)
+    return entry->image->label;
   
   return NULL;
 }
@@ -1101,6 +1108,12 @@ static void menu_draw_entry(config_menu_entry_t *entry, int row, bool selected) 
     // icon depends if floppy is inserted xyz
     u8g2_DrawXBM(&u8g2, hl_w-MENU_ENTRY_BASE, ypos-8, 8, 8,
 	 sdc_get_image_name(entry->fsel->index)?icn_floppy_bits:icn_empty_bits);
+  }
+  
+  if(entry->type == CONFIG_MENU_ENTRY_IMAGE) {
+    // rom images are stored behind the drives
+    u8g2_DrawXBM(&u8g2, hl_w-MENU_ENTRY_BASE, ypos-8, 8, 8,
+	 sdc_get_image_name(MAX_DRIVES+entry->image->index)?icn_floppy_bits:icn_empty_bits);
   }
   
   if(selected)
@@ -1217,17 +1230,17 @@ void menu_goto(config_menu_t *menu) {
   menu_state->type = CONFIG_MENU_ENTRY_MENU;
 }
 
-static void menu_file_selector_open(config_menu_entry_t *entry) {
+static void menu_file_selector_open_fsel(config_fsel_t *fsel) {
   menu_push();
-  menu_state->fsel = entry->fsel;
+  menu_state->fsel = fsel;
   menu_state->selected = 1;
   menu_state->scroll = 0;
   menu_state->type = CONFIG_MENU_ENTRY_FILESELECTOR;
   
   // scan file system
-  menu_state->dir = sdc_readdir(entry->fsel->index, NULL, (void*)entry->fsel->ext);
+  menu_state->dir = sdc_readdir(fsel->index, NULL, (void*)fsel->ext);
   // try to jump to current file. Get the current image name and path
-  char *name = sdc_get_image_name(entry->fsel->index);
+  char *name = sdc_get_image_name(fsel->index);
   if(name) {
     debugf("trying to jump to %s", name);
     // try to find name in file list
@@ -1249,6 +1262,30 @@ static void menu_file_selector_open(config_menu_entry_t *entry) {
   
 }
 
+static void menu_file_selector_open(config_menu_entry_t *entry) {
+  menu_file_selector_open_fsel(entry->fsel);
+}
+
+// An <image> entry is picked with the normal file selector. The file selector
+// gets the image slot (behind the drives) as its index.
+static void menu_image_selector_open(config_menu_entry_t *entry) {
+  config_image_t *img = entry->image;
+  if(!img->proxy) {
+    config_fsel_t *f = calloc(1, sizeof(config_fsel_t));
+    f->index = MAX_DRIVES + img->index;
+    f->label = img->label;
+    f->ext = img->ext;
+    f->def = img->def;
+    f->action = img->action;
+    f->none_str = img->none_str?img->none_str:"No Image";
+    img->proxy = f;
+  }
+  menu_file_selector_open_fsel(img->proxy);
+}
+
+// action to run once the image the user has just chosen has been uploaded
+static config_action_t *menu_pending_image_action = NULL;
+
 static void menu_fileselector_select(sdc_dir_entry_t *entry) {
   int drive = menu_state->fsel->index;
   debugf("drive %d, file selected '%s'", drive, entry->name);
@@ -1260,6 +1297,7 @@ static void menu_fileselector_select(sdc_dir_entry_t *entry) {
       menu_pop();
       // Eject
       sdc_image_open(drive, NULL);
+      if(drive >= MAX_DRIVES) menu_pending_image_action = NULL;
     } else {	
       // check if we are going up one dir and try to select the
       // directory we are coming from
@@ -1304,11 +1342,13 @@ static void menu_fileselector_select(sdc_dir_entry_t *entry) {
     } else {
       // request insertion of this image
       debugf("loading image %s", entry->name);
+      menu_pending_image_action = (drive >= MAX_DRIVES) ? menu_state->fsel->action : NULL;
       sdc_image_open(drive, entry->name);
     }
 #else
     // request insertion of this image
     debugf("loading image %s", entry->name);
+    menu_pending_image_action = (drive >= MAX_DRIVES) ? menu_state->fsel->action : NULL;
     sdc_image_open(drive, entry->name);
 #endif
 
@@ -1339,6 +1379,10 @@ static void menu_select(void) {
     menu_file_selector_open(entry);
     break;
     
+  case CONFIG_MENU_ENTRY_IMAGE:
+    menu_image_selector_open(entry);
+    break;
+
   case CONFIG_MENU_ENTRY_MENU:
     menu_goto(entry->menu);
     break;
@@ -1368,7 +1412,11 @@ static void menu_select(void) {
   }
 }
 
+static void menu_boot_timeout(void);
+
 void menu_do(int event) {
+  if(event == MENU_EVENT_BOOT_TIMEOUT) { menu_boot_timeout(); return; }
+
   // -1 is a timer event used to scroll the current file name if it's to long
   // for the OSD
   if(event < 0) {
@@ -1448,6 +1496,112 @@ static void menu_task(__attribute__((unused)) void *parms) {
   }
 }
 
+/* ===== xml defaults and rom image uploads at power-up ===== */
+
+// How long the core is held in reset for rom image uploads before the MCU gives up
+#define BOOT_UPLOAD_TIMEOUT_MS 30000
+
+static bool boot_hold = false;           // core is held in reset until the rom images are uploaded
+static TickType_t boot_hold_tick;
+static TimerHandle_t boot_timer = NULL;
+
+static unsigned long menu_ms(TickType_t t) { return (unsigned long)t * 1000UL / configTICK_RATE_HZ; }
+
+// Turn the default= of an xml file/image selector into a path below the card's
+// mount point. "kick.rom" and "/roms/x/kick.rom" are relative to the card's root.
+static void menu_set_xml_default(int slot, const char *def) {
+  if(!def || !*def) return;
+  if(sdc_get_image_name(slot)) return;        // the ini file already holds a choice
+
+  const char *mp = CARD_MOUNTPOINT;
+  size_t mplen = strlen(mp);
+  if(!mplen && strncasecmp(def, "/sd/", 4) == 0) def += 3;   // "/sd/x" -> "/x" where the mount point is empty
+  bool has_mp = mplen && strncasecmp(def, mp, mplen) == 0 && (def[mplen] == '/' || !def[mplen]);
+
+  char *path = malloc(mplen + strlen(def) + 2);
+  if(!path) return;
+  if(has_mp) strcpy(path, def);
+  else       sprintf(path, "%s%s%s", mp, (def[0] == '/')?"":"/", def);
+  sdc_set_default(slot, path);
+  free(path);
+}
+
+static int menu_apply_defaults_menu(config_menu_t *menu) {
+  int images = 0;
+  for(config_menu_entry_t *e = menu->entries; e->type != CONFIG_MENU_ENTRY_UNKNOWN; e++) {
+    if(e->type == CONFIG_MENU_ENTRY_MENU) images += menu_apply_defaults_menu(e->menu);
+    else if(e->type == CONFIG_MENU_ENTRY_FILESELECTOR) {
+      if(e->fsel->index < MAX_DRIVES) menu_set_xml_default(e->fsel->index, e->fsel->def);
+    } else if(e->type == CONFIG_MENU_ENTRY_IMAGE) {
+      menu_set_xml_default(MAX_DRIVES + e->image->index, e->image->def);
+      if(sdc_get_image_name(MAX_DRIVES + e->image->index)) images++;
+    }
+  }
+  return images;
+}
+
+// Feed the default= of all file selectors and image entries into the sd card layer
+// (unless the ini file already chose something). Returns the number of rom images
+// that will be uploaded.
+static int menu_apply_defaults(void) {
+  return cfg && cfg->menu ? menu_apply_defaults_menu(cfg->menu) : 0;
+}
+
+static void menu_boot_release(const char *why) {
+  if(!boot_hold) return;
+  boot_hold = false;
+  if(boot_timer) xTimerStop(boot_timer, 0);
+
+  TickType_t now = xTaskGetTickCount();
+  debugf("BOOT: rom image uploads %s, releasing core reset after %lu ms (MCU uptime %lu ms)",
+	 why, menu_ms(now - boot_hold_tick), menu_ms(now));
+
+  if(config_get_action("ready")) sys_run_action_by_name("ready");
+  else                           sys_set_val('R', 0);
+}
+
+static void menu_boot_timer_cb(__attribute__((unused)) TimerHandle_t t) {
+  menu_notify(MENU_EVENT_BOOT_TIMEOUT);
+}
+
+bool menu_boot_hold_active(void) { return boot_hold; }
+
+// Called once the default images have been opened. If there is nothing (left) to upload
+// the core is released right away, e.g. because the file was missing or the core refused it.
+void menu_boot_check_uploads(void) {
+  if(!boot_hold) return;
+  if(!sdc_image_upload_in_progress() && !sdc_check_for_pending_image_uploads())
+    menu_boot_release("not needed (nothing uploaded, core uses its flash ROM)");
+  else if(boot_timer)
+    xTimerStart(boot_timer, 0);   // don't hold the core forever if the transfer stalls
+}
+
+// called by the sd card layer (com task) when an upload has completed or failed
+void menu_image_upload_finished(int image, int ok) {
+  menu_debugf("image %d upload finished, ok=%d", image, ok);
+
+  if(boot_hold) {
+    // more images to upload? the core stays in reset
+    if(!sdc_image_upload_in_progress() && !sdc_check_for_pending_image_uploads())
+      menu_boot_release(ok?"done":"done (with errors)");
+    return;
+  }
+
+  // chosen by the user: run the action of the image entry (usually a reset)
+  config_action_t *a = menu_pending_image_action;
+  menu_pending_image_action = NULL;
+  if(ok && a) sys_run_action(a);
+}
+
+static void menu_boot_timeout(void) {
+  if(!boot_hold) return;
+  debugf("ERROR: ROM-UPLOAD-TIMEOUT: rom image upload did not finish within %d ms. "
+	 "The core is started anyway; check that the core was built with ENABLE_ROM_LOADER "
+	 "and that the SD card is readable.", BOOT_UPLOAD_TIMEOUT_MS);
+  for(int i=0;i<MAX_IMAGES;i++) sdc_image_open(MAX_DRIVES+i, NULL);
+  menu_boot_release("timed out");
+}
+
 void menu_init(void) {
   menu_debugf("Initializing");
 
@@ -1496,10 +1650,26 @@ void menu_init(void) {
     menu_debugf("Processing init action");
     sys_run_action_by_name("init");
 
+    // The init action has loaded the ini file. Now fill in what the xml names
+    // as default for everything the ini did not set. The files are opened later
+    // by sdc_mount_defaults().
+    int images = menu_apply_defaults();
+
     menu_goto(cfg->menu);    
 
-    // ready to run core
-    sys_run_action_by_name("ready");
+    if(images) {
+      // Rom images are uploaded to the core by the MCU. The core is held in reset (as left by
+      // the init action) and the ready action is run once the uploads are done.
+      boot_hold = true;
+      boot_hold_tick = xTaskGetTickCount();
+      boot_timer = xTimerCreate("Boot upload timeout", pdMS_TO_TICKS(BOOT_UPLOAD_TIMEOUT_MS),
+				pdFALSE, NULL, menu_boot_timer_cb);
+      debugf("BOOT: holding core in reset for %d rom image upload(s) (MCU uptime %lu ms)",
+	     images, menu_ms(boot_hold_tick));
+    } else {
+      // ready to run core
+      sys_run_action_by_name("ready");
+    }
   }
     
   // switch MCU controlled leds off

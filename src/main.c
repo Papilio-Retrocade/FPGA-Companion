@@ -92,10 +92,17 @@ static void com_task(__attribute__((unused)) void *p ) {
     // user configure ones from the ini file
     sdc_mount_defaults();
 
-    // cold reset so the C64 boots with default images (especially CRT) already loaded.
-    // Without this, the CPU starts before the CRT ROM is in SDRAM and ignores it.
-    sys_set_val('R', 3);
-    sys_set_val('R', 0);
+    if(menu_boot_hold_active()) {
+      // The core is held in reset for its rom images. They are uploaded while the main
+      // loop below serves the core's requests, the ready action releases the reset
+      // when that is done. If nothing needs to be uploaded the core is released here.
+      menu_boot_check_uploads();
+    } else {
+      // cold reset so the C64 boots with default images (especially CRT) already loaded.
+      // Without this, the CPU starts before the CRT ROM is in SDRAM and ignores it.
+      sys_set_val('R', 3);
+      sys_set_val('R', 0);
+    }
   }
 
   debugf("Entering main loop");

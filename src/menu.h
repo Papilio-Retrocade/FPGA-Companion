@@ -16,6 +16,7 @@
 #define MENU_EVENT_PGDOWN 9
 #define MENU_EVENT_INPUT_CHANGED 10
 #define MENU_EVENT_STATUS_CHANGED 11
+#define MENU_EVENT_BOOT_TIMEOUT 12
 
 // variables
 typedef struct {
@@ -50,5 +51,8 @@ menu_variable_t **menu_get_variables(void);
 void menu_set_value(unsigned char id, unsigned char value);
 void menu_do(int);
 void menu_notify(unsigned long msg);
+bool menu_boot_hold_active(void);
+void menu_boot_check_uploads(void);
+void menu_image_upload_finished(int image, int ok);
 
 #endif // MENU_H

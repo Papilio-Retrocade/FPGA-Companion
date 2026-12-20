@@ -25,6 +25,7 @@
 #define CONFIG_XML_ELEMENT_LIST          12
 #define CONFIG_XML_ELEMENT_LISTENTRY     13
 #define CONFIG_XML_ELEMENT_BUTTON        14
+#define CONFIG_XML_ELEMENT_IMAGE         15
 
 static int config_element;
 static int config_depth;
@@ -66,6 +67,7 @@ static config_menu_t *config_xml_new_menu(config_menu_t *parent);
 static void config_xml_new_fileselector(config_menu_t *menu);
 static void config_xml_new_list(config_menu_t *menu);
 static void config_xml_new_button(config_menu_t *menu);
+static void config_xml_new_image(config_menu_t *menu);
 
 /* ============================================================================= */
 /* ================================ config ===================================== */
@@ -297,12 +299,13 @@ static config_menu_entry_t *config_xml_get_last_menu_entry(config_menu_t *menu, 
 }
 
 const char *config_menuentry_get_type_str(config_menu_entry_t *entry) {
-  const char *names[] = { "menu", "fileselector", "list", "button", "unknown" };
+  const char *names[] = { "menu", "fileselector", "list", "button", "unknown", "image" };
 
   if(entry->type == CONFIG_MENU_ENTRY_MENU)         return names[0];
   if(entry->type == CONFIG_MENU_ENTRY_FILESELECTOR) return names[1];
   if(entry->type == CONFIG_MENU_ENTRY_LIST)         return names[2];
   if(entry->type == CONFIG_MENU_ENTRY_BUTTON)       return names[3];
+  if(entry->type == CONFIG_MENU_ENTRY_IMAGE)        return names[5];
   return names[4];  
 }
 
@@ -324,6 +327,10 @@ static int config_xml_menu_element(char *name) {
     config_xml_new_button(menu);      	
     config_element = CONFIG_XML_ELEMENT_BUTTON;
     return 0;
+  } else if(strcasecmp(name, "image") == 0) {
+    config_xml_new_image(menu);
+    config_element = CONFIG_XML_ELEMENT_IMAGE;
+    return 0;
   } else
     debugf("WARNING: Unexpected menu element %s in state %d", name, config_element);
     
@@ -342,6 +349,7 @@ static void config_xml_menu_attribute(char *name, char *value) {
 static void config_dump_fileselector(config_fsel_t *fs);
 static void config_dump_button(config_button_t *btn);
 static void config_dump_list(config_list_t *ls);
+static void config_dump_image(config_image_t *img);
 
 static void config_dump_menu(config_menu_t *mnu) {
   debugf("Menu, label=\"%s\"", mnu->label);
@@ -360,6 +368,9 @@ static void config_dump_menu(config_menu_t *mnu) {
     case CONFIG_MENU_ENTRY_BUTTON:
       config_dump_button(mnu->entries[i].button);
       break;
+    case CONFIG_MENU_ENTRY_IMAGE:
+      config_dump_image(mnu->entries[i].image);
+      break;
     }    
   }
 }
@@ -375,6 +386,7 @@ static void config_xml_new_fileselector(config_menu_t *menu) {
   fsel->ext = NULL;
   fsel->def = NULL;
   fsel->action = NULL;
+  fsel->none_str = NULL;
 
   config_menu_entry_t *me = config_xml_new_menu_entry(menu);
   me->type = CONFIG_MENU_ENTRY_FILESELECTOR;
@@ -547,6 +559,63 @@ static void config_dump_button(config_button_t *btn) {
   if(btn->action) config_dump_action(btn->action);
 }
 
+/* ============================================================================= */
+/* ================================= image ===================================== */
+/* ============================================================================= */
+
+static void config_xml_new_image(config_menu_t *menu) {
+  config_image_t *image = malloc(sizeof(config_image_t));
+  image->index = 0;
+  image->label = NULL;
+  image->ext = NULL;
+  image->def = NULL;
+  image->none_str = NULL;
+  image->none_icn = NULL;
+  image->action = NULL;
+  image->proxy = NULL;
+
+  config_menu_entry_t *me = config_xml_new_menu_entry(menu);
+  me->type = CONFIG_MENU_ENTRY_IMAGE;
+  me->image = image;
+}
+
+static void config_xml_image_attribute(char *name, char *value) {
+  config_menu_entry_t *me = config_xml_get_last_menu_entry(cfg->menu, config_depth-3);
+  if(me && me->type == CONFIG_MENU_ENTRY_IMAGE && me->image) {
+    config_image_t *img = me->image;
+    if(strcasecmp(name, "label") == 0 && !img->label)
+      img->label = strdup(value);
+    else if(strcasecmp(name, "ext") == 0 && !img->ext)
+      img->ext = config_parse_strlist(value, ';');
+    else if(strcasecmp(name, "index") == 0) {
+      int idx = atoi(value);
+      if(idx < 0 || idx >= MAX_IMAGES) {
+	debugf("WARNING: image index %d out of range (0..%d)", idx, MAX_IMAGES-1);
+	idx = 0;
+      }
+      img->index = idx;
+    }
+    else if(strcasecmp(name, "default") == 0 && !img->def)
+      img->def = strdup(value);
+    else if(strcasecmp(name, "none_str") == 0 && !img->none_str)
+      img->none_str = strdup(value);
+    else if(strcasecmp(name, "none_icn") == 0)
+      ; // icons are not supported by this menu, accepted so upstream xml files parse
+    else if(strcasecmp(name, "action") == 0)
+      img->action = config_get_action(value);
+
+    else
+      debugf("WARNING: Unused image attribute '%s'", name);
+  }
+}
+
+static void config_dump_image(config_image_t *img) {
+  debugf("Image, index=%d, label=\"%s\" ext=[%s], default=\"%s\", none=\"%s\"",
+	 img->index, img->label?img->label:"", img->ext?img->ext[0]:"",
+	 img->def?img->def:"<none>", img->none_str?img->none_str:"<default>");
+  if(img->action) config_dump_action(img->action);
+}
+
 void config_dump(void) {
   debugf("========================== Config ==========================");
 
@@ -650,6 +719,7 @@ void xml_element_end_cb(void) {
   case CONFIG_XML_ELEMENT_FILSELECTOR:
   case CONFIG_XML_ELEMENT_LIST:
   case CONFIG_XML_ELEMENT_BUTTON:
+  case CONFIG_XML_ELEMENT_IMAGE:
     config_element = CONFIG_XML_ELEMENT_MENU;
     break;
     
@@ -699,6 +769,10 @@ void xml_attribute_cb(char *name, char *value) {
     
   case CONFIG_XML_ELEMENT_BUTTON:
     config_xml_button_attribute(name, value);
+    break;
+
+  case CONFIG_XML_ELEMENT_IMAGE:
+    config_xml_image_attribute(name, value);
     break;
   }
 }

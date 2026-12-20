@@ -2,6 +2,7 @@
 #define SDC_H
 
 #include "config.h"
+#include <stdbool.h>
 #include <ff.h>
 #include <diskio.h>   // for DEV_SD
 
@@ -33,7 +34,9 @@ char *sdc_get_image_name(int drive);
 char *sdc_get_cwd(int drive);
 void sdc_set_default(int drive, const char *name);
 unsigned long sdc_get_read_count(int drive);
-void sdc_mount_defaults(void);
+int sdc_mount_defaults(void);   // returns number of images that could not be opened
+bool sdc_image_upload_in_progress(void);
+bool sdc_check_for_pending_image_uploads(void);
 #ifdef ESP_PLATFORM
 void sdc_load_core(char *fname);
 #endif
