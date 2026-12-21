@@ -29,6 +29,7 @@
 #include "debug.h"
 #include "config.h"
 #include "mcu_hw.h"
+//#define SDC_VERIFY_BURST
 
 static SemaphoreHandle_t sdc_sem;
 
@@ -55,6 +56,13 @@ __attribute__((weak)) void mcu_hw_spi_rx_buf(unsigned char *data, unsigned int l
 
 // set while a ROM image is being uploaded: sector reads then use bursts
 static bool image_burst_read = false;
+#ifdef SDC_VERIFY_BURST
+static uint32_t crc32_upd(uint32_t c, const uint8_t *d, uint32_t n) {
+  while(n--) { c ^= *d++; for(int k=0;k<8;k++) c = (c>>1) ^ (0xEDB88320u & -(c&1)); }
+  return c;
+}
+static uint32_t verify_crc = 0xffffffffu;
+#endif
 
 static void sdc_spi_begin(void) {
   mcu_hw_spi_begin();  
@@ -425,6 +433,9 @@ static void image_send_chunk(int image, uint32_t len) {
     image_burst_read = true;
     FRESULT fr = f_read(&fil[MAX_DRIVES+image], buf, want, &got);
     image_burst_read = false;
+#ifdef SDC_VERIFY_BURST
+    if(fr == FR_OK && got == want) verify_crc = crc32_upd(verify_crc, buf, got);
+#endif
     if(fr != FR_OK || got != want) {
       // short read: the file shrank or the card failed. Don't leave the core waiting.
       failed = true;
@@ -449,6 +460,15 @@ static void image_send_chunk(int image, uint32_t len) {
     }
   }
   bool done = failed || !image_bytes2send[image];
+  if(done && !failed) {
+#ifdef SDC_VERIFY_BURST
+    uint32_t c2 = 0xffffffffu; UINT g;
+    f_lseek(&fil[MAX_DRIVES+image], 0);
+    while(f_read(&fil[MAX_DRIVES+image], buf, sizeof(buf), &g) == FR_OK && g) c2 = crc32_upd(c2, buf, g);
+    sdc_debugf("VERIFY: burst crc %08lx, byte-wise crc %08lx -> %s", (unsigned long)~verify_crc, (unsigned long)~c2, verify_crc==c2?"MATCH":"MISMATCH");
+    verify_crc = 0xffffffffu;
+#endif
+  }
   if(done) {
     unsigned long ms = (xTaskGetTickCount() - image_start_tick[image]) * 1000UL / configTICK_RATE_HZ;
     if(failed)
@@ -571,7 +591,14 @@ int sdc_handle_event(void) {
     for(int i=0;i<MAX_IMAGES;i++) {
       if(fil[MAX_DRIVES+i].flag && image_bytes2send[i]) {
 	int buffer = sdc_rom_image_get_buffer(i);
-	if(buffer > 0) { image_send_chunk(i, buffer); break; }
+	// keep feeding while the core has room: waiting for the next IRQ costs
+	// more than the transfer itself
+	while(buffer > 0) {
+	  image_send_chunk(i, buffer);
+	  if(!fil[MAX_DRIVES+i].flag || !image_bytes2send[i]) break;
+	  buffer = sdc_rom_image_get_buffer(i);
+	}
+	if(buffer > 0 || !image_bytes2send[i]) break;
       }
     }
   }

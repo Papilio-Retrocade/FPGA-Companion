@@ -454,10 +454,10 @@ extern TaskHandle_t com_task_handle;
 static spi_device_handle_t spi;
 static spi_device_handle_t spi_rd;
 #ifndef MCU_HW_BURST_RD_HZ
-#define MCU_HW_BURST_RD_HZ 2000000
+#define MCU_HW_BURST_RD_HZ 4000000   // measured: 4 MHz reads are byte-exact, 10 MHz corrupts (FPGA needs a gap per byte)
 #endif
 #ifndef MCU_HW_BURST_RX
-#define MCU_HW_BURST_RX 64
+#define MCU_HW_BURST_RX 512
 #endif
 static SemaphoreHandle_t sem;
 
@@ -683,7 +683,7 @@ void mcu_hw_spi_flash_end() {
 // incoming byte, so writes may follow each other back to back. Bytes the FPGA
 // sends back need a few core clocks to be prepared, hence the slower read clock.
 #ifndef MCU_HW_BURST_TX
-#define MCU_HW_BURST_TX 64
+#define MCU_HW_BURST_TX 512
 #endif
 void mcu_hw_spi_tx_buf(const unsigned char *data, unsigned int len) {
   while(len) {
