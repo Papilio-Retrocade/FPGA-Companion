@@ -29,13 +29,40 @@
 #include "debug.h"
 #include "config.h"
 #include "mcu_hw.h"
+//#define SDC_VERIFY_BURST
 
 static SemaphoreHandle_t sdc_sem;
 
 static FATFS fs;
 
-static FIL fil[MAX_DRIVES];
+// disk images (0..MAX_DRIVES-1) followed by the rom images (MAX_DRIVES..)
+#define SDC_SLOTS (MAX_DRIVES+MAX_IMAGES)
+static FIL fil[SDC_SLOTS];
 static DWORD *lktbl[MAX_DRIVES];
+
+// rom image upload state, per image slot
+static uint32_t image_bytes2send[MAX_IMAGES];
+static uint32_t image_total[MAX_IMAGES];
+static uint32_t image_logged[MAX_IMAGES];
+static TickType_t image_start_tick[MAX_IMAGES];
+
+// Platforms without burst transfers fall back to byte by byte
+__attribute__((weak)) void mcu_hw_spi_tx_buf(const unsigned char *data, unsigned int len) {
+  while(len--) mcu_hw_spi_tx_u08(*data++);
+}
+__attribute__((weak)) void mcu_hw_spi_rx_buf(unsigned char *data, unsigned int len) {
+  while(len--) *data++ = mcu_hw_spi_tx_u08(0);
+}
+
+// set while a ROM image is being uploaded: sector reads then use bursts
+static bool image_burst_read = false;
+#ifdef SDC_VERIFY_BURST
+static uint32_t crc32_upd(uint32_t c, const uint8_t *d, uint32_t n) {
+  while(n--) { c ^= *d++; for(int k=0;k<8;k++) c = (c>>1) ^ (0xEDB88320u & -(c&1)); }
+  return c;
+}
+static uint32_t verify_crc = 0xffffffffu;
+#endif
 
 static void sdc_spi_begin(void) {
   mcu_hw_spi_begin();  
@@ -72,7 +99,8 @@ int sdc_read_sector(unsigned long sector, unsigned char *buffer) {
   while(mcu_hw_spi_tx_u08(0));  // wait for ready
 
   // read 512 bytes sector data
-  for(int i=0;i<512;i++) buffer[i] = mcu_hw_spi_tx_u08(0);
+  if(image_burst_read) mcu_hw_spi_rx_buf(buffer, 512);
+  else for(int i=0;i<512;i++) buffer[i] = mcu_hw_spi_tx_u08(0);
 
   mcu_hw_spi_end();
 
@@ -261,8 +289,8 @@ static int fs_init() {
 // -------------- higher layer routines provided to the firmware ----------------
  
 // keep track of working directory for each drive
-static char *cwd[MAX_DRIVES];
-static char *image_name[MAX_DRIVES];
+static char *cwd[SDC_SLOTS];
+static char *image_name[SDC_SLOTS];
 static int lba_offset[MAX_DRIVES];  // sectors to skip at start of file (copier header)
 
 // sector requests served per drive; lets callers tell when a core's drive
@@ -274,6 +302,7 @@ unsigned long sdc_get_read_count(int drive) {
 }
 
 void sdc_set_default(int drive, const char *name) {
+  if(drive < 0 || drive >= SDC_SLOTS) return;
   sdc_debugf("set default %d: %s", drive, name);
   
   // A valid filename will currently always begin with the mount point
@@ -292,10 +321,12 @@ void sdc_set_default(int drive, const char *name) {
 }
 
 char *sdc_get_image_name(int drive) {
+  if(drive < 0 || drive >= SDC_SLOTS) return NULL;
   return image_name[drive];
 }
 
 char *sdc_get_cwd(int drive) {
+  if(drive < 0 || drive >= SDC_SLOTS) return NULL;
   return cwd[drive];
 }
 
@@ -320,6 +351,181 @@ static DWORD clmt_clust(FIL *fp, FSIZE_t ofs) {
   return cl + *tbl; /* Return the cluster number */
 }
 #endif
+
+
+// ------------------------- rom image upload (SPI_SDC_IMAGE) -------------------------
+//
+// A rom image is streamed to the core over SPI instead of being read by the core
+// from the sd card. The protocol is the one of MiSTle-Dev's sd_card.v (ENABLE_ROM_LOADER):
+//   SELECT  : 8, 1, image, size[31:0]      core answers with rom_image_accepted
+//   STATUS  : 8, 0, image -> status(bit7=accepted), fifo space[15:0]
+//   WRITE   : 8, 2, image, data ...        at most the space reported by STATUS
+// The core raises the SDC irq whenever it wants more data.
+
+bool sdc_image_upload_in_progress(void) {
+  for(int image=0;image<MAX_IMAGES;image++)
+    if(fil[MAX_DRIVES+image].flag && image_bytes2send[image])
+      return true;
+  return false;
+}
+
+static int sdc_rom_image_get_buffer(int image) {
+  sdc_spi_begin();
+  mcu_hw_spi_tx_u08(SPI_SDC_IMAGE);
+  mcu_hw_spi_tx_u08(SPI_SDC_IMAGE_STATUS);
+  mcu_hw_spi_tx_u08(image);
+
+  uint8_t status = mcu_hw_spi_tx_u08(0);
+  uint16_t buffer = mcu_hw_spi_tx_u08(0);
+  buffer = (buffer << 8) + mcu_hw_spi_tx_u08(0);
+  mcu_hw_spi_end();
+
+  // bit 7 clear: the core has not accepted the image (e.g. wrong size, or the
+  // core was built without ENABLE_ROM_LOADER)
+  if(!(status & 0x80)) return -1;
+  return buffer;
+}
+
+static void sdc_rom_image_selected(int image, unsigned long size) {
+  if(!fil[MAX_DRIVES+image].flag && !size) return;   // nothing to de-select
+
+  if(size) sdc_debugf("IMG %d: selected. Size = %lu", image, size);
+  else     sdc_debugf("IMG %d: deselected", image);
+
+  sdc_spi_begin();
+  mcu_hw_spi_tx_u08(SPI_SDC_IMAGE);
+  mcu_hw_spi_tx_u08(SPI_SDC_IMAGE_SELECT);
+  mcu_hw_spi_tx_u08(image);
+  mcu_hw_spi_tx_u08((size >> 24) & 0xff);
+  mcu_hw_spi_tx_u08((size >> 16) & 0xff);
+  mcu_hw_spi_tx_u08((size >> 8) & 0xff);
+  mcu_hw_spi_tx_u08(size & 0xff);
+  mcu_hw_spi_end();
+}
+
+static void sdc_rom_image_close(int image) {
+  f_close(&fil[MAX_DRIVES+image]);
+  memset(&fil[MAX_DRIVES+image], 0, sizeof(FIL));
+  image_bytes2send[image] = 0;
+}
+
+// called with the upload finished (done != 0) or aborted; implemented in menu.c
+extern void menu_image_upload_finished(int image, int ok);
+
+static void image_send_chunk(int image, uint32_t len) {
+  // piece size: small static buffer, the com task stack is only 4k. A WRITE
+  // command may be split into several SPI transactions, the fifo doesn't care.
+  static uint8_t buf[512];
+
+  sdc_lock();
+
+  if(!image_bytes2send[image] || !fil[MAX_DRIVES+image].flag || !len) {
+    sdc_unlock();
+    return;
+  }
+
+  if(len > image_bytes2send[image]) len = image_bytes2send[image];
+  image_bytes2send[image] -= len;
+  bool failed = false;
+
+  while(len) {
+    UINT want = (len > sizeof(buf)) ? sizeof(buf) : len, got = 0;
+    image_burst_read = true;
+    FRESULT fr = f_read(&fil[MAX_DRIVES+image], buf, want, &got);
+    image_burst_read = false;
+#ifdef SDC_VERIFY_BURST
+    if(fr == FR_OK && got == want) verify_crc = crc32_upd(verify_crc, buf, got);
+#endif
+    if(fr != FR_OK || got != want) {
+      // short read: the file shrank or the card failed. Don't leave the core waiting.
+      failed = true;
+      break;
+    }
+
+    sdc_spi_begin();
+    mcu_hw_spi_tx_u08(SPI_SDC_IMAGE);
+    mcu_hw_spi_tx_u08(SPI_SDC_IMAGE_WRITE);
+    mcu_hw_spi_tx_u08(image);
+    mcu_hw_spi_tx_buf(buf, got);
+    mcu_hw_spi_end();
+    len -= got;
+  }
+
+  {
+    uint32_t sent = image_total[image] - image_bytes2send[image];
+    if((sent >> 16) != (image_logged[image] >> 16)) {
+      image_logged[image] = sent;
+      sdc_debugf("IMG %d: %lu/%lu bytes sent, MCU tick %lu ms", image, (unsigned long)sent,
+		 (unsigned long)image_total[image], (unsigned long)(xTaskGetTickCount() * 1000UL / configTICK_RATE_HZ));
+    }
+  }
+  bool done = failed || !image_bytes2send[image];
+  if(done && !failed) {
+#ifdef SDC_VERIFY_BURST
+    uint32_t c2 = 0xffffffffu; UINT g;
+    f_lseek(&fil[MAX_DRIVES+image], 0);
+    while(f_read(&fil[MAX_DRIVES+image], buf, sizeof(buf), &g) == FR_OK && g) c2 = crc32_upd(c2, buf, g);
+    sdc_debugf("VERIFY: burst crc %08lx, byte-wise crc %08lx -> %s", (unsigned long)~verify_crc, (unsigned long)~c2, verify_crc==c2?"MATCH":"MISMATCH");
+    verify_crc = 0xffffffffu;
+#endif
+  }
+  if(done) {
+    unsigned long ms = (xTaskGetTickCount() - image_start_tick[image]) * 1000UL / configTICK_RATE_HZ;
+    if(failed)
+      debugf("ERROR: ROM image %d: read error from SD card while uploading '%s' (%lu of %lu bytes sent)",
+	     image, image_name[MAX_DRIVES+image]?image_name[MAX_DRIVES+image]:"?",
+	     (unsigned long)(image_total[image]-image_bytes2send[image]), (unsigned long)image_total[image]);
+    else
+      sdc_debugf("IMG %d: upload done, %lu bytes in %lu ms", image, (unsigned long)image_total[image], ms);
+
+    sdc_rom_image_close(image);
+
+    // tell the core that the image "has been removed", i.e. no more data follows
+    sdc_spi_begin();
+    mcu_hw_spi_tx_u08(SPI_SDC_IMAGE);
+    mcu_hw_spi_tx_u08(SPI_SDC_IMAGE_SELECT);
+    mcu_hw_spi_tx_u08(image);
+    for(int i=0;i<4;i++) mcu_hw_spi_tx_u08(0);
+    mcu_hw_spi_end();
+  }
+
+  sdc_unlock();
+
+  // done without the lock: the menu runs actions and may start the next upload
+  if(done) menu_image_upload_finished(image, !failed);
+}
+
+static bool sdc_image_start_transfer(int image) {
+  image_total[image] = image_bytes2send[image] = fil[MAX_DRIVES+image].obj.objsize;
+  image_start_tick[image] = xTaskGetTickCount();
+  image_logged[image] = 0;
+  sdc_rom_image_selected(image, image_total[image]);
+
+  if(sdc_rom_image_get_buffer(image) < 0) {
+    debugf("ERROR: ROM image %d ('%s', %lu bytes) was rejected by the core. "
+	   "The core either does not accept this size or was built without ENABLE_ROM_LOADER; "
+	   "it will use its built-in/flash ROM instead.",
+	   image, image_name[MAX_DRIVES+image]?image_name[MAX_DRIVES+image]:"?",
+	   (unsigned long)image_total[image]);
+    sdc_rom_image_close(image);
+    return false;
+  }
+  return true;
+}
+
+// start the next opened but not yet started upload. True if one was started.
+bool sdc_check_for_pending_image_uploads(void) {
+  bool started = false;
+  sdc_lock();
+  for(int image=0;image<MAX_IMAGES && !started;image++) {
+    if(fil[MAX_DRIVES+image].flag && !image_bytes2send[image]) {
+      sdc_debugf("IMG %d: starting upload", image);
+      started = sdc_image_start_transfer(image);
+    }
+  }
+  sdc_unlock();
+  return started;
+}
 
 int sdc_handle_event(void) {  
   // read sd status
@@ -379,6 +585,22 @@ int sdc_handle_event(void) {
     mcu_hw_spi_end();
 
     sdc_unlock();
+  } else {
+    // no sd card request: the core may be asking for more rom image data. Only one
+    // upload is served at a time as there is only one fifo on the fpga side.
+    for(int i=0;i<MAX_IMAGES;i++) {
+      if(fil[MAX_DRIVES+i].flag && image_bytes2send[i]) {
+	int buffer = sdc_rom_image_get_buffer(i);
+	// keep feeding while the core has room: waiting for the next IRQ costs
+	// more than the transfer itself
+	while(buffer > 0) {
+	  image_send_chunk(i, buffer);
+	  if(!fil[MAX_DRIVES+i].flag || !image_bytes2send[i]) break;
+	  buffer = sdc_rom_image_get_buffer(i);
+	}
+	if(buffer > 0 || !image_bytes2send[i]) break;
+      }
+    }
   }
 
   return 0;
@@ -415,72 +637,68 @@ static int sdc_image_inserted(char drive, unsigned long size, char *ext) {
   return 0;
 }
 
-#ifdef ESP_PLATFORM
+// open a rom image and start uploading it to the core (or queue it behind a running upload)
+static int sdc_rom_image_open(int image, char *name) {
+  int slot = MAX_DRIVES+image;
 
-void sdc_load_core(char *fname) {
-    /* Optimized with 4KB buffer and proper semaphore locking */
-    #define CORE_BUF_SIZE 4096
-    uint8_t *corebuf = malloc(CORE_BUF_SIZE);
-    if (!corebuf) {
-        debugf("Out of memory for core buffer");
-        return;
-    }
-
-    FIL f;
-
+  // a running upload of this slot is cancelled: the core is told the image is gone
+  if(fil[slot].flag) {
     sdc_lock();
+    sdc_rom_image_selected(image, 0);
+    sdc_rom_image_close(image);
+    sdc_unlock();
+  }
+  image_bytes2send[image] = 0;
 
-    if (f_open(&f, fname, FA_READ) != FR_OK) {
-        debugf("Cannot open core file");
-        free(corebuf);
-        sdc_unlock();
-        return;
-    }
+  if(image_name[slot]) { free(image_name[slot]); image_name[slot] = NULL; }
 
-    int addr = 0x100000;  // FPGA bitstream location in SPI Flash
-    unsigned int cnt = 0;
-    unsigned int total_written = 0;
-    unsigned long file_size = f_size(&f);
+  // nothing to load: the image has been de-selected
+  if(!name) return 0;
 
-    debugf("Starting FPGA flash programming (%lu bytes)\n", file_size);
+  char fname[strlen(cwd[slot]) + strlen(name) + 2];
+  strcpy(fname, cwd[slot]); strcat(fname, "/"); strcat(fname, name);
 
-    /* Acquire flash semaphore for exclusive access */
-    mcu_hw_spi_flash_begin();
-
-    debugf("Erasing flash region (2MB)\n");
-    mcu_hw_erase_flash_region(addr, 0x200000);  // Erase 2MB for safety
-
-    debugf("Writing bitstream\n");
-    while (!f_eof(&f)) {
-        f_read(&f, corebuf, CORE_BUF_SIZE, &cnt);
-        if (cnt > 0) {
-            mcu_hw_write_flash(addr, corebuf, cnt);
-            addr += cnt;
-            total_written += cnt;
-
-            /* Progress indicator every 64KB */
-            if (total_written % 65536 == 0) {
-                debugf("Progress: %u / %lu bytes (%.1f%%)\n",
-                       total_written, file_size,
-                       100.0 * total_written / file_size);
-            }
-        }
-    }
-
-    f_close(&f);
-    mcu_hw_spi_flash_end();
+  sdc_lock();
+  FRESULT r = f_open(&fil[slot], fname, FA_OPEN_EXISTING | FA_READ);
+  if(r != FR_OK) {
+    memset(&fil[slot], 0, sizeof(FIL));
     sdc_unlock();
 
-    debugf("FPGA flash complete (%u bytes). Trigger reconfig to boot new bitstream.\n",
-           total_written);
+    // This line is meant to be found by whoever debugs a core that doesn't start:
+    // an agent reading the WiFi log can grep for ROM-MISSING.
+    if(r == FR_NO_FILE || r == FR_NO_PATH)
+      debugf("ERROR: ROM-MISSING: image %d file '%s' not found on the SD card. "
+	     "Copy the ROM file to exactly this path on the SD card (ROMs live in /roms/<core>/). "
+	     "The core will use the ROM stored in flash instead, if it has one.", image, fname);
+    else
+      debugf("ERROR: ROM-UNREADABLE: image %d file '%s' could not be opened (FatFs error %d). "
+	     "Check the SD card. The core will use the ROM stored in flash instead, if it has one.",
+	     image, fname, (int)r);
+    return -1;
+  }
+  sdc_unlock();
 
-    free(corebuf);
-    #undef CORE_BUF_SIZE
+  image_name[slot] = strdup(name);
+  sdc_debugf("IMG %d: uploading %s (%lu bytes)", image, fname, (unsigned long)f_size(&fil[slot]));
+
+  // One image is transferred at a time (one fifo on the fpga side). Others wait
+  // until the running one is done and are started by sdc_check_for_pending_image_uploads().
+  for(int i=0;i<MAX_IMAGES;i++)
+    if(i != image && fil[MAX_DRIVES+i].flag && image_bytes2send[i]) {
+      sdc_debugf("IMG %d: delayed, image %d is still uploading", image, i);
+      return 0;
+    }
+
+  sdc_lock();
+  bool ok = sdc_image_start_transfer(image);
+  sdc_unlock();
+  return ok ? 0 : -1;
 }
 
-#endif
-
 int sdc_image_open(int drive, char *name) {
+  if(drive < 0 || drive >= SDC_SLOTS) return -1;
+  if(drive >= MAX_DRIVES) return sdc_rom_image_open(drive-MAX_DRIVES, name);
+
   // tell core that the "disk" has been removed
   sdc_image_inserted(drive, 0, NULL);
 
@@ -724,10 +942,10 @@ int sdc_init(void) {
 
   if(fs_init() == 0) {
     // setup paths
-    for(int d=0;d<MAX_DRIVES;d++) {
+    for(int d=0;d<SDC_SLOTS;d++) {
       cwd[d] = strdup(CARD_MOUNTPOINT);
       image_name[d] = NULL;
-      lba_offset[d] = 0;
+      if(d < MAX_DRIVES) lba_offset[d] = 0;
     }
     sdc_debugf("SD card is ready");
   }
@@ -735,13 +953,15 @@ int sdc_init(void) {
   return 0;
 }
 
-void sdc_mount_defaults(void) {
+int sdc_mount_defaults(void) {
+  int failed = 0;
   sdc_debugf("Mounting all default images ...");
 
-  // try to mount (default) images
-  for(int drive=0;drive<MAX_DRIVES;drive++) {
+  // try to mount (default) images, drives first, then the rom images
+  for(int drive=0;drive<SDC_SLOTS;drive++) {
     char *name = sdc_get_image_name(drive);
-    sdc_debugf("Processing drive %d: %s", drive, name?name:"<no image>");
+    sdc_debugf("Processing %s %d: %s", (drive<MAX_DRIVES)?"drive":"image",
+	       (drive<MAX_DRIVES)?drive:(drive-MAX_DRIVES), name?name:"<no image>");
     
     if(name) {
       // create a local copy as sdc_image_open frees its own copy
@@ -752,9 +972,11 @@ void sdc_mount_defaults(void) {
 	// open failed, also reset the path
 	if(cwd[drive]) free(cwd[drive]);
 	cwd[drive] = strdup(CARD_MOUNTPOINT);
+	failed++;
       }
     }
   }
+  return failed;
 }
 
 // use a locking mechanism to make sure the file system isn't modified

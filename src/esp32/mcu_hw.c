@@ -452,6 +452,13 @@ static const esp_flash_spi_device_config_t flash_device_cfg = {
 
 extern TaskHandle_t com_task_handle;
 static spi_device_handle_t spi;
+static spi_device_handle_t spi_rd;
+#ifndef MCU_HW_BURST_RD_HZ
+#define MCU_HW_BURST_RD_HZ 4000000   // measured: 4 MHz reads are byte-exact, 10 MHz corrupts (FPGA needs a gap per byte)
+#endif
+#ifndef MCU_HW_BURST_RX
+#define MCU_HW_BURST_RX 512
+#endif
 static SemaphoreHandle_t sem;
 
 static void irq_handler(void *) {
@@ -483,7 +490,7 @@ void mcu_hw_spi_init(void) {
      .quadwp_io_num = -1,
      .quadhd_io_num = -1,
      .intr_flags = ESP_INTR_FLAG_LOWMED,      // Needed to fix "No free interrupt inputs for USB interrupt (flags 0x802)" errors
-     .max_transfer_sz = 32
+     .max_transfer_sz = 512
   };
   
   spi_bus_initialize(SPI_HOST_ID, &buscfg, SPI_DMA_CH_AUTO);
@@ -499,6 +506,11 @@ void mcu_hw_spi_init(void) {
   };
   
   spi_bus_add_device(SPI_HOST_ID, &devcfg, &spi);
+
+  // second handle on the same bus, only used for burst reads of ROM image data
+  // (the FPGA needs a gap between bytes it returns, so this runs slower)
+  devcfg.clock_speed_hz = MCU_HW_BURST_RD_HZ;
+  spi_bus_add_device(SPI_HOST_ID, &devcfg, &spi_rd);
 
   // Chip select is active-low, so we'll initialise it to a driven-high state
   debugf("  CSn  = GPIO%d", PIN_NUM_CS);
@@ -665,6 +677,31 @@ void mcu_hw_spi_flash_begin() {
 
 void mcu_hw_spi_flash_end() {
   xSemaphoreGive(sem);
+}
+
+// Burst transfers. Only used for the ROM image upload: the FPGA latches every
+// incoming byte, so writes may follow each other back to back. Bytes the FPGA
+// sends back need a few core clocks to be prepared, hence the slower read clock.
+#ifndef MCU_HW_BURST_TX
+#define MCU_HW_BURST_TX 512
+#endif
+void mcu_hw_spi_tx_buf(const unsigned char *data, unsigned int len) {
+  while(len) {
+    unsigned int n = (len > MCU_HW_BURST_TX) ? MCU_HW_BURST_TX : len;
+    spi_transaction_t trans = { .length = 8*n, .tx_buffer = data };
+    if(spi_device_polling_transmit(spi, &trans) != ESP_OK) debugf("SPI burst failed");
+    data += n; len -= n;
+  }
+}
+
+void mcu_hw_spi_rx_buf(unsigned char *data, unsigned int len) {
+  static const unsigned char zeros[512] = { 0 };
+  while(len) {
+    unsigned int n = (len > MCU_HW_BURST_RX) ? MCU_HW_BURST_RX : len;
+    spi_transaction_t trans = { .length = 8*n, .tx_buffer = zeros, .rx_buffer = data };
+    if(spi_device_polling_transmit(spi_rd, &trans) != ESP_OK) debugf("SPI burst failed");
+    data += n; len -= n;
+  }
 }
 
 unsigned char mcu_hw_spi_tx_u08(unsigned char b) {

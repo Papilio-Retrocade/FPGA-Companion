@@ -14,7 +14,8 @@
 #define CONFIG_MAX_PRIORITY          (25)
 #endif
 
-#define MAX_DRIVES                   (6)
+#define MAX_DRIVES                   (6)   // max disk floppy/hdd drives supported
+#define MAX_IMAGES                   (8)   // max rom/memory images supported (8 = what sd_card.v can address)
 #define MAX_HID_DEVICES              (4)
 #define MAX_XBOX_DEVICES             (2)
 
@@ -49,13 +50,27 @@ typedef struct config_action_S {
   config_action_command_t *commands;
 } config_action_t;
 
-typedef struct {
+typedef struct config_fsel_S {
   unsigned char index;
   char *label;
   char *def;
   char **ext;
   config_action_t *action;
+  char *none_str;   // text of the "no disk" entry, NULL = "No Disk" (set for image selectors)
 } config_fsel_t;
+
+// <image> entry: a rom/memory image that is streamed into the core
+// over SPI (SPI_SDC_IMAGE) instead of being read by the core from the sd card
+typedef struct {
+  unsigned char index;     // image slot 0..MAX_IMAGES-1 (stored behind the drives)
+  char *label;
+  char **ext;
+  char *def;               // file loaded at power-up, e.g. /sd/roms/nanomig/kick.rom
+  char *none_str;          // text of the "no image" entry (default "No Image")
+  unsigned char *none_icn; // unused for now, parsed for xml compatibility
+  config_action_t *action;
+  struct config_fsel_S *proxy; // fileselector used to pick the file, created by the menu
+} config_image_t;
 
 typedef struct {
   char *label;
@@ -80,6 +95,7 @@ typedef struct {
 #define CONFIG_MENU_ENTRY_FILESELECTOR  2
 #define CONFIG_MENU_ENTRY_LIST          3
 #define CONFIG_MENU_ENTRY_BUTTON        4
+#define CONFIG_MENU_ENTRY_IMAGE         5
 
 typedef struct {
   unsigned char type;
@@ -88,6 +104,7 @@ typedef struct {
     config_fsel_t *fsel;    
     config_list_t *list;    
     config_button_t *button;
+    config_image_t *image;
   };  
 } config_menu_entry_t;
 
