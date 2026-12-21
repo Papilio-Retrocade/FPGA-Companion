@@ -563,6 +563,21 @@ static void config_dump_button(config_button_t *btn) {
 /* ================================= image ===================================== */
 /* ============================================================================= */
 
+// the xml parser hands over attribute values as they are in the file, resolve the few
+// entities that matter in menu texts (e.g. none_str="&lt;flash&gt;")
+static char *config_unescape(const char *str) {
+  char *out = strdup(str), *o = out;
+  while(*str) {
+    if(!strncmp(str, "&lt;", 4))        { *o++ = '<'; str += 4; }
+    else if(!strncmp(str, "&gt;", 4))   { *o++ = '>'; str += 4; }
+    else if(!strncmp(str, "&quot;", 6)) { *o++ = '"'; str += 6; }
+    else if(!strncmp(str, "&amp;", 5))  { *o++ = '&'; str += 5; }
+    else *o++ = *str++;
+  }
+  *o = 0;
+  return out;
+}
+
 static void config_xml_new_image(config_menu_t *menu) {
   config_image_t *image = malloc(sizeof(config_image_t));
   image->index = 0;
@@ -598,7 +613,7 @@ static void config_xml_image_attribute(char *name, char *value) {
     else if(strcasecmp(name, "default") == 0 && !img->def)
       img->def = strdup(value);
     else if(strcasecmp(name, "none_str") == 0 && !img->none_str)
-      img->none_str = strdup(value);
+      img->none_str = config_unescape(value);
     else if(strcasecmp(name, "none_icn") == 0)
       ; // icons are not supported by this menu, accepted so upstream xml files parse
     else if(strcasecmp(name, "action") == 0)

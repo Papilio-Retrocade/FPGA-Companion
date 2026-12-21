@@ -1499,7 +1499,7 @@ static void menu_task(__attribute__((unused)) void *parms) {
 /* ===== xml defaults and rom image uploads at power-up ===== */
 
 // How long the core is held in reset for rom image uploads before the MCU gives up
-#define BOOT_UPLOAD_TIMEOUT_MS 30000
+#define BOOT_UPLOAD_TIMEOUT_MS 120000
 
 static bool boot_hold = false;           // core is held in reset until the rom images are uploaded
 static TickType_t boot_hold_tick;
@@ -1561,6 +1561,7 @@ static void menu_boot_release(const char *why) {
 }
 
 static void menu_boot_timer_cb(__attribute__((unused)) TimerHandle_t t) {
+  debugf("BOOT: upload watchdog fired at MCU uptime %lu ms", menu_ms(xTaskGetTickCount()));
   menu_notify(MENU_EVENT_BOOT_TIMEOUT);
 }
 
@@ -1572,8 +1573,10 @@ void menu_boot_check_uploads(void) {
   if(!boot_hold) return;
   if(!sdc_image_upload_in_progress() && !sdc_check_for_pending_image_uploads())
     menu_boot_release("not needed (nothing uploaded, core uses its flash ROM)");
-  else if(boot_timer)
-    xTimerStart(boot_timer, 0);   // don't hold the core forever if the transfer stalls
+  else if(boot_timer) {
+    debugf("BOOT: upload watchdog started at MCU uptime %lu ms (%d ms)", menu_ms(xTaskGetTickCount()), BOOT_UPLOAD_TIMEOUT_MS);
+    xTimerStart(boot_timer, 0);
+  }   // don't hold the core forever if the transfer stalls
 }
 
 // called by the sd card layer (com task) when an upload has completed or failed

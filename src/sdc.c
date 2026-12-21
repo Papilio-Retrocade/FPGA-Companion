@@ -42,6 +42,7 @@ static DWORD *lktbl[MAX_DRIVES];
 // rom image upload state, per image slot
 static uint32_t image_bytes2send[MAX_IMAGES];
 static uint32_t image_total[MAX_IMAGES];
+static uint32_t image_logged[MAX_IMAGES];
 static TickType_t image_start_tick[MAX_IMAGES];
 
 static void sdc_spi_begin(void) {
@@ -424,6 +425,14 @@ static void image_send_chunk(int image, uint32_t len) {
     len -= got;
   }
 
+  {
+    uint32_t sent = image_total[image] - image_bytes2send[image];
+    if((sent >> 16) != (image_logged[image] >> 16)) {
+      image_logged[image] = sent;
+      sdc_debugf("IMG %d: %lu/%lu bytes sent, MCU tick %lu ms", image, (unsigned long)sent,
+		 (unsigned long)image_total[image], (unsigned long)(xTaskGetTickCount() * 1000UL / configTICK_RATE_HZ));
+    }
+  }
   bool done = failed || !image_bytes2send[image];
   if(done) {
     unsigned long ms = (xTaskGetTickCount() - image_start_tick[image]) * 1000UL / configTICK_RATE_HZ;
@@ -454,6 +463,7 @@ static void image_send_chunk(int image, uint32_t len) {
 static bool sdc_image_start_transfer(int image) {
   image_total[image] = image_bytes2send[image] = fil[MAX_DRIVES+image].obj.objsize;
   image_start_tick[image] = xTaskGetTickCount();
+  image_logged[image] = 0;
   sdc_rom_image_selected(image, image_total[image]);
 
   if(sdc_rom_image_get_buffer(image) < 0) {
@@ -989,7 +999,8 @@ int sdc_mount_defaults(void) {
   // try to mount (default) images, drives first, then the rom images
   for(int drive=0;drive<SDC_SLOTS;drive++) {
     char *name = sdc_get_image_name(drive);
-    sdc_debugf("Processing drive %d: %s", drive, name?name:"<no image>");
+    sdc_debugf("Processing %s %d: %s", (drive<MAX_DRIVES)?"drive":"image",
+	       (drive<MAX_DRIVES)?drive:(drive-MAX_DRIVES), name?name:"<no image>");
     
     if(name) {
       // create a local copy as sdc_image_open frees its own copy
