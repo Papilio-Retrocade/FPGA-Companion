@@ -6,6 +6,18 @@ This fork adds ESP32-S3 support for the [Papilio Retrocade](https://papilioworks
 (GW2A-18C FPGA + ESP32-S3) on top of Till Harbaum's upstream
 [FPGA-Companion](https://github.com/harbaum/FPGA-Companion).
 
+## [2.2.10] - 2026-12-21
+
+### Added
+- `<image>` menu element: the core's XML names a boot ROM on the SD card, streamed in while the core is held in reset. A missing file logs `ERROR: ROM-MISSING` and the core uses its flash ROM.
+- Fileselector `default=` is mounted at boot.
+- Burst SPI for image upload (512 KB in 2.9 s instead of 38.2 s).
+
+### Removed
+- SD card core load (`sdc_load_core()` and the `/cores` menu entry).
+
+See RELEASE_NOTES_v2.2.10.md.
+
 ## [2.1.0] - 2026-10-05
 
 ### Added
