@@ -38,7 +38,6 @@ int sdc_mount_defaults(void);   // returns number of images that could not be op
 bool sdc_image_upload_in_progress(void);
 bool sdc_check_for_pending_image_uploads(void);
 #ifdef ESP_PLATFORM
-void sdc_load_core(char *fname);
 #endif
 
 #endif // SDC_H
