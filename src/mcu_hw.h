@@ -35,6 +35,8 @@ esp_err_t mcu_hw_reinit_flash(void);
 // HW SPI interface
 void mcu_hw_spi_begin(void);
 unsigned char mcu_hw_spi_tx_u08(unsigned char b);
+void mcu_hw_spi_tx_buf(const unsigned char *data, unsigned int len);
+void mcu_hw_spi_rx_buf(unsigned char *data, unsigned int len);
 void mcu_hw_spi_end(void);
 
 #endif // MCU_HW_H

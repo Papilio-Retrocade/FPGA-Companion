@@ -45,6 +45,17 @@ static uint32_t image_total[MAX_IMAGES];
 static uint32_t image_logged[MAX_IMAGES];
 static TickType_t image_start_tick[MAX_IMAGES];
 
+// Platforms without burst transfers fall back to byte by byte
+__attribute__((weak)) void mcu_hw_spi_tx_buf(const unsigned char *data, unsigned int len) {
+  while(len--) mcu_hw_spi_tx_u08(*data++);
+}
+__attribute__((weak)) void mcu_hw_spi_rx_buf(unsigned char *data, unsigned int len) {
+  while(len--) *data++ = mcu_hw_spi_tx_u08(0);
+}
+
+// set while a ROM image is being uploaded: sector reads then use bursts
+static bool image_burst_read = false;
+
 static void sdc_spi_begin(void) {
   mcu_hw_spi_begin();  
   mcu_hw_spi_tx_u08(SPI_TARGET_SDC);
@@ -80,7 +91,8 @@ int sdc_read_sector(unsigned long sector, unsigned char *buffer) {
   while(mcu_hw_spi_tx_u08(0));  // wait for ready
 
   // read 512 bytes sector data
-  for(int i=0;i<512;i++) buffer[i] = mcu_hw_spi_tx_u08(0);
+  if(image_burst_read) mcu_hw_spi_rx_buf(buffer, 512);
+  else for(int i=0;i<512;i++) buffer[i] = mcu_hw_spi_tx_u08(0);
 
   mcu_hw_spi_end();
 
@@ -410,7 +422,10 @@ static void image_send_chunk(int image, uint32_t len) {
 
   while(len) {
     UINT want = (len > sizeof(buf)) ? sizeof(buf) : len, got = 0;
-    if(f_read(&fil[MAX_DRIVES+image], buf, want, &got) != FR_OK || got != want) {
+    image_burst_read = true;
+    FRESULT fr = f_read(&fil[MAX_DRIVES+image], buf, want, &got);
+    image_burst_read = false;
+    if(fr != FR_OK || got != want) {
       // short read: the file shrank or the card failed. Don't leave the core waiting.
       failed = true;
       break;
@@ -420,7 +435,7 @@ static void image_send_chunk(int image, uint32_t len) {
     mcu_hw_spi_tx_u08(SPI_SDC_IMAGE);
     mcu_hw_spi_tx_u08(SPI_SDC_IMAGE_WRITE);
     mcu_hw_spi_tx_u08(image);
-    for(UINT i=0;i<got;i++) mcu_hw_spi_tx_u08(buf[i]);
+    mcu_hw_spi_tx_buf(buf, got);
     mcu_hw_spi_end();
     len -= got;
   }
