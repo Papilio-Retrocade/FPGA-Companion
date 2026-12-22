@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <stdbool.h>
 #include <inttypes.h>
+#include <ctype.h>
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -358,6 +359,28 @@ static bool autorun_start(rom_kind_t kind, int drive, unsigned long reads_before
 #define ROM_LOAD_RECV_BUF 4096
 
 /* Reject path separators/traversal -- caller must supply a bare filename */
+/* Undo URL encoding in a query value, in place: "+" becomes a space and
+ * "%XX" the byte it names. httpd_query_key_value() returns values still
+ * encoded, so "Super+Mario+Bros.+%28World%29.nes" used to become the file
+ * name on the SD card. Decoded before the name/dir safety checks, so an
+ * encoded "/" or ".." is still refused. */
+static void url_decode_in_place(char *s)
+{
+    char *out = s;
+    for (char *in = s; *in; in++) {
+        if (*in == '+') {
+            *out++ = ' ';
+        } else if (*in == '%' && isxdigit((unsigned char)in[1]) && isxdigit((unsigned char)in[2])) {
+            char hex[3] = { in[1], in[2], 0 };
+            *out++ = (char)strtol(hex, NULL, 16);
+            in += 2;
+        } else {
+            *out++ = *in;
+        }
+    }
+    *out = '\0';
+}
+
 static bool rom_load_name_is_safe(const char *name)
 {
     if (!name || !*name) return false;
@@ -395,7 +418,7 @@ static esp_err_t handle_rom_exists(httpd_req_t *req)
     add_cors_headers(req);
     if (httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK ||
         httpd_query_key_value(query, "name", name, sizeof(name)) != ESP_OK ||
-        !rom_load_name_is_safe(name)) {
+        (url_decode_in_place(name), !rom_load_name_is_safe(name))) {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Missing or invalid ?name=");
         return ESP_FAIL;
     }
@@ -460,6 +483,7 @@ static esp_err_t handle_rom_load(httpd_req_t *req)
                             "Missing required query parameter: ?name=game.a26");
         return ESP_FAIL;
     }
+    url_decode_in_place(name);
 
     esp_err_t location_result = httpd_query_key_value(query, "location", location, sizeof(location));
     if (location_result == ESP_OK) {
