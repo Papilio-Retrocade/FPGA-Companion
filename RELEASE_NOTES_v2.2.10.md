@@ -34,7 +34,8 @@ flash tests, v0.1.4 factory), cores loaded to FPGA SRAM or flash over WiFi:
 - `default="/roms/pacmania.adf"` opened and drive 0 inserted.
 - NanoMig (Kickstart 3.1 and 1.3, Pac-Mania), NanoMac (System 6.0.7), C64, Atari ST,
   Apple IIe and SNES boot as before; OSD and keyboard traffic work.
-- Not tested: the content of an uploaded `<image>` (no read-back path), Bluetooth,
+- The exact `fpga_companion-v2.2.10.bin` was installed into `ota_0` with the loader and booted (`PAPILIO_APP version=v2.2.10`), with NanoMig coming up from flash.
+- Not tested: the merged provisioning image (it was assembled from the v2.2.9 image with the v0.1.5 loader and this app, and never written to a board), the content of an uploaded `<image>` (no read-back path), Bluetooth,
   mouse, and HDD images.
 
 ## Artifacts
