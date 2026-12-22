@@ -116,6 +116,7 @@ typedef struct config_menu_S {
 typedef struct {
   char *name;
   int version;
+  char *version_str;   // <config version="..."> as written, reported on the network status page
   config_action_t **actions;
   config_menu_t *menu;
 } config_t;

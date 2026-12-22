@@ -41,6 +41,7 @@ void config_init(void) {
   cfg = malloc(sizeof(config_t));
   cfg->name = NULL;  
   cfg->version = -1;  
+  cfg->version_str = NULL;
   cfg->menu = NULL;  
 
   // initialize empty actions list
@@ -92,8 +93,10 @@ static int config_xml_config_element(char *name) {
 static void config_xml_config_attribute(char *name, char *value) {    
   if(strcasecmp(name, "name") == 0 && !cfg->name)
     cfg->name = strdup(value);
-  else if(strcasecmp(name, "version") == 0)
+  else if(strcasecmp(name, "version") == 0) {
     cfg->version = atoi(value);
+    if(!cfg->version_str) cfg->version_str = strdup(value);
+  }
   else
     debugf("WARNING: Unused config attribute '%s'", name);
 }

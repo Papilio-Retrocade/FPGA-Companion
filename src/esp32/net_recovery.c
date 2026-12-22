@@ -33,6 +33,7 @@
 #include "../osd.h"
 #include "../hid.h"
 #include "../sysctrl.h"  /* core_id, CORE_ID_C64 */
+#include "../config.h"   /* cfg: the running core's menu name and version */
 
 static const char *TAG = "net_recovery";
 
@@ -88,12 +89,39 @@ static esp_err_t handle_options_preflight(httpd_req_t *req)
  * GET / — status page
  * ========================================================================= */
 
+/* Name for the PAPILIO_CORE line: the core's menu XML name if it has one,
+ * else the name of Companion's built-in menu for its core ID. Quotes and line
+ * breaks are replaced so the line stays one line the Loader can parse. */
+static void status_core_field(char *out, size_t len, const char *text)
+{
+    size_t i = 0;
+    for (; text && text[i] && i + 1 < len; i++) {
+        char c = text[i];
+        out[i] = (c == '"' || c == '\r' || c == '\n') ? '_' : c;
+    }
+    out[i] = '\0';
+}
+
+static const char *builtin_core_name(unsigned id)
+{
+    static const char *names[] = {
+        "unknown", "Atari ST", "C64", "VIC-20", "Amiga", "Atari 2600", "SNES", "NES"
+    };
+    return id < sizeof(names) / sizeof(names[0]) ? names[id] : "unknown";
+}
+
 static esp_err_t handle_status(httpd_req_t *req)
 {
     const esp_partition_t *running = esp_ota_get_running_partition();
     const esp_app_desc_t  *app     = esp_app_get_description();
 
-    char buf[1280];
+    char core_name[48], core_version[32];
+    status_core_field(core_name, sizeof(core_name),
+                      (cfg && cfg->name) ? cfg->name : builtin_core_name(core_id));
+    status_core_field(core_version, sizeof(core_version),
+                      (cfg && cfg->version_str) ? cfg->version_str : "unknown");
+
+    char buf[1664];
     int n = snprintf(buf, sizeof(buf),
         "FPGA Companion - Network Recovery\r\n"
         "==================================\r\n"
@@ -115,14 +143,20 @@ static esp_err_t handle_status(httpd_req_t *req)
         "  Type keys / drive the OSD (network keyboard):\r\n"
         "    curl -X POST http://<device-ip>:%d/type --data-binary \"{show}{down}{select}\"\r\n"
         "    tokens: {osd} {show} {hide} {up} {down} {left} {right} {pgup} {pgdn} {select} {enter} {space}\r\n"
-        "PAPILIO_FEATURES rom-load type\r\n",
+        "  Upload into a core's own folder, /roms/<dir>/:\r\n"
+        "    curl -X POST \"http://<device-ip>:%d/rom-load?name=game.sfc&dir=snes\" --data-binary @game.sfc\r\n"
+        "  Is a file on the card? GET /rom-exists?dir=amiga&name=kick.rom\r\n"
+        "PAPILIO_CORE id=0x%02x name=\"%s\" version=\"%s\"\r\n"
+        "PAPILIO_FEATURES rom-load type core-info rom-dir rom-exists\r\n",
         app->version,
         running ? running->label : "unknown",
         app->version,
         app->date, app->time,
         CONFIG_NET_RECOVERY_PORT,
         CONFIG_NET_RECOVERY_PORT,
-        CONFIG_NET_RECOVERY_PORT);
+        CONFIG_NET_RECOVERY_PORT,
+        CONFIG_NET_RECOVERY_PORT,
+        (unsigned)core_id, core_name, core_version);
 
     if (n < 0 || (size_t)n >= sizeof(buf)) {
         ESP_LOGE(TAG, "Failed to format network recovery status");
@@ -188,6 +222,7 @@ static esp_err_t handle_goto_loader(httpd_req_t *req)
  * ========================================================================= */
 
 #define ROM_LOAD_DRIVE    0             /* cartridge/ROM slot for A2600/NES/SNES */
+#define ROM_DIR_MAX       16            /* longest ?dir= sub-folder name under /roms */
 
 /* C64Nano image slots, as numbered by the core (loader_sd_card.sv):
  * 0 c1541 floppy, 1 CRT, 2 PRG, 3 BIN, 4 TAP, 5 FLT */
@@ -333,7 +368,66 @@ static bool rom_load_name_is_safe(const char *name)
     return true;
 }
 
-/* Free bytes on the SD card, or UINT64_MAX if unknown. Call with sdc_lock() held. */
+/* A /roms sub-folder name from ?dir=: 1-16 of a-z 0-9 - _ (no dots, no
+ * slashes), so it can never leave /roms. */
+static bool rom_dir_is_safe(const char *dir)
+{
+    size_t n = strlen(dir);
+    if (n == 0 || n > ROM_DIR_MAX) return false;
+    for (size_t i = 0; i < n; i++) {
+        char c = dir[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_')) return false;
+    }
+    return true;
+}
+
+/* -------------------------------------------------------------------------
+ * GET /rom-exists?dir=amiga&name=kick.rom -- 200 "yes <bytes>" when the file
+ * is on the card in /roms/<dir>/ (or /roms/ without dir), 404 "no" when it
+ * isn't. Lets the Loader check a core's BIOS file before uploading a game.
+ * ------------------------------------------------------------------------- */
+static esp_err_t handle_rom_exists(httpd_req_t *req)
+{
+    char query[128]       = {0};
+    char name[FF_LFN_BUF] = {0};
+    char dir[ROM_DIR_MAX + 1] = {0};
+
+    add_cors_headers(req);
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK ||
+        httpd_query_key_value(query, "name", name, sizeof(name)) != ESP_OK ||
+        !rom_load_name_is_safe(name)) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Missing or invalid ?name=");
+        return ESP_FAIL;
+    }
+    esp_err_t dir_result = httpd_query_key_value(query, "dir", dir, sizeof(dir));
+    if ((dir_result == ESP_OK && !rom_dir_is_safe(dir)) ||
+        (dir_result != ESP_OK && dir_result != ESP_ERR_NOT_FOUND)) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid dir parameter");
+        return ESP_FAIL;
+    }
+
+    char path[sizeof(ROM_LOAD_DIR) + ROM_DIR_MAX + FF_LFN_BUF + 3];
+    if (dir[0]) snprintf(path, sizeof(path), "%s/%s/%s", ROM_LOAD_DIR, dir, name);
+    else        snprintf(path, sizeof(path), "%s/%s", ROM_LOAD_DIR, name);
+
+    FILINFO info;
+    sdc_lock();
+    FRESULT fr = f_stat(path, &info);
+    sdc_unlock();
+
+    httpd_resp_set_type(req, "text/plain");
+    if (fr == FR_OK && !(info.fattrib & AM_DIR)) {
+        char resp[48];
+        snprintf(resp, sizeof(resp), "yes %llu\r\n", (unsigned long long)info.fsize);
+        httpd_resp_sendstr(req, resp);
+    } else {
+        httpd_resp_set_status(req, "404 Not Found");
+        httpd_resp_sendstr(req, "no\r\n");
+    }
+    return ESP_OK;
+}
+
+/* Free bytes on the card, or UINT64_MAX if FatFs can't tell Call with sdc_lock() held. */
 static uint64_t rom_load_free_bytes(void)
 {
     DWORD nclst = 0;
@@ -354,6 +448,8 @@ static esp_err_t handle_rom_load(httpd_req_t *req)
     char name[FF_LFN_BUF] = {0};
     char location[8]      = {0};
     char insert_str[8]    = {0};
+    char dir[ROM_DIR_MAX + 1] = {0};
+    char dir_path[sizeof(ROM_LOAD_DIR) + ROM_DIR_MAX + 2] = {0};
     const char *upload_dir = ROM_LOAD_DIR;
     bool do_insert        = true;
     bool create_roms_dir  = true;
@@ -380,6 +476,22 @@ static esp_err_t handle_rom_load(httpd_req_t *req)
         return ESP_FAIL;
     }
 
+    /* ?dir=snes puts the file in /roms/snes/ (the folder a core's menu
+     * lists), created if missing. Not allowed with location=root. */
+    esp_err_t dir_result = httpd_query_key_value(query, "dir", dir, sizeof(dir));
+    if (dir_result == ESP_OK) {
+        if (!rom_dir_is_safe(dir) || !create_roms_dir) {
+            httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST,
+                                "Invalid dir: 1-16 lower-case letters, digits, '-' or '_', and not with location=root");
+            return ESP_FAIL;
+        }
+        snprintf(dir_path, sizeof(dir_path), "%s/%s", ROM_LOAD_DIR, dir);
+        upload_dir = dir_path;
+    } else if (dir_result != ESP_ERR_NOT_FOUND) {
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Invalid dir parameter");
+        return ESP_FAIL;
+    }
+
     if (httpd_query_key_value(query, "insert", insert_str, sizeof(insert_str)) == ESP_OK)
         do_insert = (strcmp(insert_str, "0") != 0);
 
@@ -403,7 +515,7 @@ static esp_err_t handle_rom_load(httpd_req_t *req)
     /* No size cap: the body streams to the SD card in ROM_LOAD_RECV_BUF
      * chunks, so RAM never limits it. Only free space on the card does. */
 
-    char path[sizeof(ROM_LOAD_DIR) + FF_LFN_BUF + 2];
+    char path[sizeof(ROM_LOAD_DIR) + ROM_DIR_MAX + FF_LFN_BUF + 3];
     snprintf(path, sizeof(path), "%s/%s", upload_dir, name);
 
     ESP_LOGI(TAG, "ROM load: %u bytes -> %s", (unsigned)req->content_len, path);
@@ -411,6 +523,8 @@ static esp_err_t handle_rom_load(httpd_req_t *req)
     sdc_lock();
     if (create_roms_dir)
         f_mkdir(ROM_LOAD_DIR);  /* ignore error: FR_EXIST if it's already there */
+    if (dir[0])
+        f_mkdir(dir_path);      /* same */
 
     /* FA_CREATE_ALWAYS replaces a same-named file, so its space counts as free. */
     uint64_t free_bytes = rom_load_free_bytes();
@@ -633,8 +747,8 @@ void net_recovery_start(void)
 {
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.server_port       = CONFIG_NET_RECOVERY_PORT;
-    /* status, goto-loader, rom-load, type, plus one OPTIONS preflight for each POST endpoint. */
-    cfg.max_uri_handlers  = 7;
+    /* status, goto-loader, rom-load, type, rom-exists, plus one OPTIONS preflight for each POST endpoint. */
+    cfg.max_uri_handlers  = 8;
     cfg.stack_size        = 8192;
     cfg.recv_wait_timeout = 15;  /* 15 s per recv -- long stalls indicate a dead TCP connection */
     cfg.send_wait_timeout = 15;
@@ -665,6 +779,13 @@ void net_recovery_start(void)
         .handler = handle_rom_load,
     };
     httpd_register_uri_handler(server, &rom_load_uri);
+
+    static const httpd_uri_t rom_exists_uri = {
+        .uri     = "/rom-exists",
+        .method  = HTTP_GET,
+        .handler = handle_rom_exists,
+    };
+    httpd_register_uri_handler(server, &rom_exists_uri);
 
     static const httpd_uri_t type_uri = {
         .uri     = "/type",
