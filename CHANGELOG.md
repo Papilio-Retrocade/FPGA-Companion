@@ -6,6 +6,11 @@ This fork adds ESP32-S3 support for the [Papilio Retrocade](https://papilioworks
 (GW2A-18C FPGA + ESP32-S3) on top of Till Harbaum's upstream
 [FPGA-Companion](https://github.com/harbaum/FPGA-Companion).
 
+## [Unreleased]
+
+### Changed
+- `/rom-load` no longer caps uploads at 1 MB; it refuses only when the SD card lacks space for the file.
+
 ## [2.2.10] - 2026-12-21
 
 ### Added

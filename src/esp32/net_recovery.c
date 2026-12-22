@@ -187,7 +187,6 @@ static esp_err_t handle_goto_loader(httpd_req_t *req)
  *   curl -X POST "http://<device-ip>:3232/rom-load?name=a2600crt.bin&location=root" --data-binary @a2600crt.bin
  * ========================================================================= */
 
-#define ROM_LOAD_MAX_SIZE (1024 * 1024) /* 1 MB cap -- covers every cart/disk-style core */
 #define ROM_LOAD_DRIVE    0             /* cartridge/ROM slot for A2600/NES/SNES */
 
 /* C64Nano image slots, as numbered by the core (loader_sd_card.sv):
@@ -334,6 +333,21 @@ static bool rom_load_name_is_safe(const char *name)
     return true;
 }
 
+/* Free bytes on the SD card, or UINT64_MAX if unknown. Call with sdc_lock() held. */
+static uint64_t rom_load_free_bytes(void)
+{
+    DWORD nclst = 0;
+    FATFS *fs   = NULL;
+    if (f_getfree(CARD_MOUNTPOINT, &nclst, &fs) != FR_OK || !fs)
+        return UINT64_MAX;
+#if FF_MAX_SS != FF_MIN_SS
+    uint64_t ssize = fs->ssize;
+#else
+    uint64_t ssize = FF_MAX_SS;
+#endif
+    return (uint64_t)nclst * fs->csize * ssize;
+}
+
 static esp_err_t handle_rom_load(httpd_req_t *req)
 {
     char query[192]       = {0};
@@ -386,20 +400,35 @@ static esp_err_t handle_rom_load(httpd_req_t *req)
         return ESP_FAIL;
     }
 
-    if (req->content_len > ROM_LOAD_MAX_SIZE) {
-        ESP_LOGE(TAG, "ROM too large: %d bytes (max %d)", req->content_len, ROM_LOAD_MAX_SIZE);
-        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Data too large (max 1 MB)");
-        return ESP_FAIL;
-    }
+    /* No size cap: the body streams to the SD card in ROM_LOAD_RECV_BUF
+     * chunks, so RAM never limits it. Only free space on the card does. */
 
     char path[sizeof(ROM_LOAD_DIR) + FF_LFN_BUF + 2];
     snprintf(path, sizeof(path), "%s/%s", upload_dir, name);
 
-    ESP_LOGI(TAG, "ROM load: %d bytes -> %s", req->content_len, path);
+    ESP_LOGI(TAG, "ROM load: %u bytes -> %s", (unsigned)req->content_len, path);
 
     sdc_lock();
     if (create_roms_dir)
         f_mkdir(ROM_LOAD_DIR);  /* ignore error: FR_EXIST if it's already there */
+
+    /* FA_CREATE_ALWAYS replaces a same-named file, so its space counts as free. */
+    uint64_t free_bytes = rom_load_free_bytes();
+    if (free_bytes != UINT64_MAX) {
+        FILINFO fno;
+        if (f_stat(path, &fno) == FR_OK && !(fno.fattrib & AM_DIR))
+            free_bytes += fno.fsize;
+        if ((uint64_t)req->content_len > free_bytes) {
+            sdc_unlock();
+            ESP_LOGE(TAG, "Not enough space for %s: need %u bytes, %u KB free", path,
+                     (unsigned)req->content_len, (unsigned)(free_bytes / 1024));
+            char msg[64];
+            snprintf(msg, sizeof(msg), "Not enough space on the SD card (%u KB free)",
+                     (unsigned)(free_bytes / 1024));
+            httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, msg);
+            return ESP_FAIL;
+        }
+    }
 
     FIL fil;
     if (f_open(&fil, path, FA_WRITE | FA_CREATE_ALWAYS) != FR_OK) {
@@ -416,23 +445,23 @@ static esp_err_t handle_rom_load(httpd_req_t *req)
         return ESP_FAIL;
     }
 
-    int  remaining = req->content_len;
-    int  written   = 0;
+    size_t remaining = req->content_len;
+    size_t written   = 0;
     bool recv_err  = false;
 
     while (remaining > 0) {
-        int to_recv = (remaining < ROM_LOAD_RECV_BUF) ? remaining : ROM_LOAD_RECV_BUF;
+        int to_recv = (remaining < ROM_LOAD_RECV_BUF) ? (int)remaining : ROM_LOAD_RECV_BUF;
         int recv    = httpd_req_recv(req, buf, to_recv);
         if (recv == HTTPD_SOCK_ERR_TIMEOUT) continue;
         if (recv <= 0) {
-            ESP_LOGE(TAG, "Receive error (%d) after %d bytes", recv, written);
+            ESP_LOGE(TAG, "Receive error (%d) after %u bytes", recv, (unsigned)written);
             recv_err = true;
             break;
         }
 
         UINT bw = 0;
         if (f_write(&fil, buf, recv, &bw) != FR_OK || bw != (UINT)recv) {
-            ESP_LOGE(TAG, "SD write error after %d bytes", written);
+            ESP_LOGE(TAG, "SD write error after %u bytes", (unsigned)written);
             recv_err = true;
             break;
         }
@@ -453,7 +482,7 @@ static esp_err_t handle_rom_load(httpd_req_t *req)
 
     sdc_unlock();
 
-    ESP_LOGI(TAG, "ROM write complete: %d bytes -> %s", written, path);
+    ESP_LOGI(TAG, "ROM write complete: %u bytes -> %s", (unsigned)written, path);
 
     rom_kind_t kind  = rom_load_kind(name);
     int        drive = rom_load_drive(kind);
@@ -497,8 +526,8 @@ static esp_err_t handle_rom_load(httpd_req_t *req)
                           "Mount failed (core not ready?); file saved.";
     char resp[sizeof(path) + 128];
     snprintf(resp, sizeof(resp),
-             "ROM upload successful! %d bytes -> %s\r\n%s\r\n",
-             written, path, status_msg);
+             "ROM upload successful! %u bytes -> %s\r\n%s\r\n",
+             (unsigned)written, path, status_msg);
     httpd_resp_set_type(req, "text/plain");
     httpd_resp_sendstr(req, resp);
 
