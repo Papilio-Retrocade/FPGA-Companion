@@ -32,6 +32,7 @@ void sdc_lock(void);
 void sdc_unlock(void);
 char *sdc_get_image_name(int drive);
 char *sdc_get_cwd(int drive);
+int sdc_set_start_dir(int drive, const char *dir);  // 0 = done, -1 = not used
 void sdc_set_default(int drive, const char *name);
 unsigned long sdc_get_read_count(int drive);
 int sdc_mount_defaults(void);   // returns number of images that could not be opened

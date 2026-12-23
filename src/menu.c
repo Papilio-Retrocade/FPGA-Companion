@@ -1237,6 +1237,9 @@ static void menu_file_selector_open_fsel(config_fsel_t *fsel) {
   menu_state->scroll = 0;
   menu_state->type = CONFIG_MENU_ENTRY_FILESELECTOR;
   
+  // open in the folder the core's XML asks for (if it exists)
+  if(fsel->dir) sdc_set_start_dir(fsel->index, fsel->dir);
+
   // scan file system
   menu_state->dir = sdc_readdir(fsel->index, NULL, (void*)fsel->ext);
   // try to jump to current file. Get the current image name and path

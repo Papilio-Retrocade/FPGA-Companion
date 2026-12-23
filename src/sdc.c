@@ -330,6 +330,39 @@ char *sdc_get_cwd(int drive) {
   return cwd[drive];
 }
 
+// Make "dir" (relative to the card root, e.g. "/roms/pce") the folder a file
+// selector opens in. Only done while the selector still sits at the card root
+// and has no image; once a game was picked the browser keeps that folder.
+// A folder that is missing leaves the card root as it was.
+int sdc_set_start_dir(int drive, const char *dir) {
+  if(drive < 0 || drive >= SDC_SLOTS || !dir || dir[0] != '/' || !cwd[drive]) return -1;
+  if(strcmp(cwd[drive], CARD_MOUNTPOINT) != 0 || image_name[drive]) return -1;
+
+  char *path = malloc(strlen(CARD_MOUNTPOINT) + strlen(dir) + 1);
+  if(!path) return -1;
+  strcpy(path, CARD_MOUNTPOINT); strcat(path, dir);
+  // a trailing '/' would give an empty name when going up
+  size_t l = strlen(path);
+  while(l > strlen(CARD_MOUNTPOINT) + 1 && path[l-1] == '/') path[--l] = 0;
+
+#ifdef ESP_PLATFORM
+  FF_DIR d;
+#else
+  DIR d;
+#endif
+  sdc_lock();
+  int ret = f_opendir(&d, path);
+  if(ret == 0) f_closedir(&d);
+  sdc_unlock();
+
+  sdc_debugf("start dir %s: opendir=%d%s", path, ret, ret?" (staying at the card root)":"");
+  if(ret != 0) { free(path); return -1; }
+
+  free(cwd[drive]);
+  cwd[drive] = path;
+  return 0;
+}
+
 #ifndef USE_FSEEK
 // this function has been taken from fatfs ff.c as it's static there
 static DWORD clmt_clust(FIL *fp, FSIZE_t ofs) {

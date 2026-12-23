@@ -57,6 +57,7 @@ typedef struct config_fsel_S {
   char **ext;
   config_action_t *action;
   char *none_str;   // text of the "no disk" entry, NULL = "No Disk" (set for image selectors)
+  char *dir;        // folder to open first, e.g. "/roms/pce"; the card root if it is missing
 } config_fsel_t;
 
 // <image> entry: a rom/memory image that is streamed into the core

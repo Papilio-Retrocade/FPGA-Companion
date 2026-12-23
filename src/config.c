@@ -390,6 +390,7 @@ static void config_xml_new_fileselector(config_menu_t *menu) {
   fsel->def = NULL;
   fsel->action = NULL;
   fsel->none_str = NULL;
+  fsel->dir = NULL;
 
   config_menu_entry_t *me = config_xml_new_menu_entry(menu);
   me->type = CONFIG_MENU_ENTRY_FILESELECTOR;
@@ -428,6 +429,8 @@ static void config_xml_fsel_attribute(char *name, char *value) {
       me->fsel->index = atoi(value);
     else if(me->fsel && strcasecmp(name, "default") == 0)
       me->fsel->def = strdup(value);
+    else if(me->fsel && strcasecmp(name, "dir") == 0 && !me->fsel->dir)
+      me->fsel->dir = strdup(value);
     else if(strcasecmp(name, "action") == 0)
       me->fsel->action = config_get_action(value);
     
