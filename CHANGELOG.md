@@ -6,10 +6,20 @@ This fork adds ESP32-S3 support for the [Papilio Retrocade](https://papilioworks
 (GW2A-18C FPGA + ESP32-S3) on top of Till Harbaum's upstream
 [FPGA-Companion](https://github.com/harbaum/FPGA-Companion).
 
-## [Unreleased]
+## [2.2.11] - 2026-12-22
+
+### Added
+- The status page (`GET /`) has a `PAPILIO_CORE id=0x.. name=".." version=".."` line naming the running core, and `PAPILIO_FEATURES` lists `core-info rom-dir rom-exists`.
+- `POST /rom-load?dir=snes` saves into `/roms/snes/` (created if missing).
+- `GET /rom-exists?dir=amiga&name=kick.rom` answers `yes <bytes>` or 404.
 
 ### Changed
 - `/rom-load` no longer caps uploads at 1 MB; it refuses only when the SD card lacks space for the file.
+
+### Fixed
+- `?name=` in `/rom-load` and `/rom-exists` is URL-decoded (`+` and `%XX`) before use, so `Super+Mario+Bros.+%28World%29.nes` is saved under its real name.
+
+See RELEASE_NOTES_v2.2.11.md.
 
 ## [2.2.10] - 2026-12-21
 
