@@ -31,6 +31,7 @@ add_executable(${PROJECT}
 	../sdc.c
 	../osd_u8g2.c
 	../menu.c
+	../overlay.c
 	../inifile.c
 	../core.c
 	../core_atarist.c

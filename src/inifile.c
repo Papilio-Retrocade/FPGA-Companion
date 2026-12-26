@@ -12,6 +12,7 @@
 #include "menu.h"     // to access menu variables
 #include "config.h"
 #include "debug.h"
+#include "overlay.h"
 
 static const char *settings_file[] = {
   NULL,
@@ -104,8 +105,9 @@ int inifile_read(char *name) {
 	      int value = atoi(p);
 	      ini_debugf("var %c = %d", id, value);
 	      
-	      // save values
-	      menu_set_value(id, value);
+	      // overlay settings live in /companion.ini, not in the core files
+	      if(!overlay_is_id(id))
+		menu_set_value(id, value);
 	    }
 	  }
 	}
@@ -147,6 +149,7 @@ void inifile_write(char *name) {
     if(!cfg) {    
       menu_legacy_variable_t *vars = menu_get_vars();
       for(int i=0;vars[i].id;i++) {
+	if(overlay_is_id(vars[i].id)) continue;
 	char str[10];
 	sprintf(str, "var %c=%d\n", vars[i].id, vars[i].value);
 	f_puts(str, &file);
@@ -154,6 +157,7 @@ void inifile_write(char *name) {
     } else {
       menu_variable_t **vars = menu_get_variables();
       for(int i=0;vars[i];i++) {
+	if(overlay_is_id(vars[i]->id)) continue;
 	char str[10];
 	sprintf(str, "var %c=%d\n", vars[i]->id, vars[i]->value);
 	f_puts(str, &file);

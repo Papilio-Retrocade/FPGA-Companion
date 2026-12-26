@@ -32,6 +32,7 @@
 #include "sysctrl.h"
 #include "debug.h"
 #include "hid.h"
+#include "overlay.h"
 
 #include "mcu_hw.h"
 
@@ -114,6 +115,7 @@ static void menu_variable_set(char id, int value) {
 	variables[i]->value = value;
 	// also set this in the core
 	sys_set_val(id, value);
+	if(overlay_is_id(id)) overlay_changed(id, value);
       }
     }
   }
@@ -280,6 +282,7 @@ static void menu_legacy_variable_set(const char *s, int val) {
 
       // also set this in the core
       sys_set_val(id, val);
+      if(overlay_is_id(id)) overlay_changed(id, val);
 
       if(core_id == CORE_ID_ATARI_ST) {      
 	// trigger cold reset if memory, chipset or TOS have been changed a
@@ -1595,6 +1598,9 @@ static void menu_boot_timeout(void) {
 void menu_init(void) {
   menu_debugf("Initializing");
 
+  // Companion-wide overlay settings (/companion.ini)
+  overlay_load();
+
   // check if a config was loaded. If no, use the legacy menu
   if(!cfg) {  
     menu_debugf("Using legacy menu");
@@ -1603,6 +1609,7 @@ void menu_init(void) {
 
     menu.forms = core_get_forms();
     menu.vars = core_get_variables();
+    overlay_extend_legacy(&menu.forms, &menu.vars);   // "Overlays" submenu
 
     // read config etc from sd card
     if(inifile_read(NULL) != 0) {
@@ -1617,6 +1624,7 @@ void menu_init(void) {
     // send initial values for all variables
     for(int i=0;menu.vars[i].id;i++)
       sys_set_val(menu.vars[i].id, menu.vars[i].value);
+    overlay_send();
     
     // release the core's reset, so it can start
     // and cold reset the core, just in case ...
@@ -1634,11 +1642,14 @@ void menu_init(void) {
     // a config was loaded, use that
     menu_debugf("Using configured menu");
 
+    overlay_extend_xml(cfg);   // "Overlays" submenu at the end of the main menu
+
     menu_debugf("Setting up variables");
     menu_setup_variables();
     
     menu_debugf("Processing init action");
     sys_run_action_by_name("init");
+    overlay_send();   // the ini file in the init action must not override /companion.ini
 
     // The init action has loaded the ini file. Now fill in what the xml names
     // as default for everything the ini did not set. The files are opened later

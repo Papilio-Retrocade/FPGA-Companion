@@ -21,6 +21,7 @@ target_sources(app PRIVATE
    	../hid.c
    	../inifile.c
    	../menu.c
+   	../overlay.c
    	../sdc.c
    	../osd_u8g2.c
    	../sysctrl.c

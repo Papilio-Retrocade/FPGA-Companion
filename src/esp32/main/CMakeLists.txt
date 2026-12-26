@@ -8,6 +8,7 @@ idf_component_register(SRCS
 	"../../puff.c"
 	"../../sdc.c"
 	"../../menu.c"
+	"../../overlay.c"
 	"../../osd_u8g2.c"
 	"../../inifile.c"
 	"../../core.c"
