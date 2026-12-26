@@ -125,8 +125,8 @@ void overlay_extend_legacy(const char ***forms, menu_legacy_variable_t **vars) {
 
   char *ov_form = malloc(160);
   sprintf(ov_form, "Overlays,0|%d;"
-          "L,Status overlay:,Off|On activity|Always,%c;"
-          "L,Debug overlay:,Off|On,%c;", entry, OVERLAY_ID_STATUS, OVERLAY_ID_DEBUG);
+          "L,Status:,Off|On activity|Always,%c;"
+          "L,Debug:,Off|On,%c;", entry, OVERLAY_ID_STATUS, OVERLAY_ID_DEBUG);
 
   const char **nf = malloc((n + 1) * sizeof(char *));
   for(int i = 0; i < n; i++) nf[i] = old[i];
@@ -176,9 +176,9 @@ void overlay_extend_xml(config_t *c) {
   sub->label = strdup("Overlays");
   sub->entries = calloc(3, sizeof(config_menu_entry_t));
   sub->entries[0].type = CONFIG_MENU_ENTRY_LIST;
-  sub->entries[0].list = xml_list(OVERLAY_ID_STATUS, "Status overlay:", st, 3, ov_status);
+  sub->entries[0].list = xml_list(OVERLAY_ID_STATUS, "Status:", st, 3, ov_status);
   sub->entries[1].type = CONFIG_MENU_ENTRY_LIST;
-  sub->entries[1].list = xml_list(OVERLAY_ID_DEBUG, "Debug overlay:", db, 2, ov_debug);
+  sub->entries[1].list = xml_list(OVERLAY_ID_DEBUG, "Debug:", db, 2, ov_debug);
   sub->entries[2].type = CONFIG_MENU_ENTRY_UNKNOWN;
 
   int cnt = 0; while(c->menu->entries[cnt].type != CONFIG_MENU_ENTRY_UNKNOWN) cnt++;
