@@ -14,10 +14,15 @@
 #include <strings.h>  // for strcasecmp
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"  // for vTaskDelay in hid_type_string()
+#include "freertos/timers.h"
+#else
+#include <FreeRTOS.h>
+#include <timers.h>
 #endif
 
 // keep a map of joysticks to be able to report
 // them individually
+static void osd_hold_reset(void);
 static uint8_t joystick_map = 0;
 static uint16_t input_device_count = 0;
 #ifdef ESP_PLATFORM
@@ -85,6 +90,7 @@ uint8_t hid_allocate_joystick(void) {
 
 void hid_release_joystick(uint8_t idx) {
   joystick_map &= ~(1<<idx);
+  osd_hold_reset();   // a pad that vanishes mid-hold must not open the menu
   usb_debugf("Releasing joystick %d (map = %02x)", idx, joystick_map);
 }
   
@@ -377,6 +383,42 @@ void mouse_parse(const hid_report_t *report, __attribute__((unused)) struct hid_
   mcu_hw_spi_end();
 }
 
+static bool joy_btn(const hid_report_t *r, const unsigned char *b, int i) {
+  return r->joystick_mouse.button[i].bitmask &&
+    (b[r->joystick_mouse.button[i].byte_offset] & r->joystick_mouse.button[i].bitmask);
+}
+
+// Holding Select+Start (nothing else pressed) for OSD_HOLD_MS opens/closes the OSD.
+// Select and Start keep reaching the core during the hold. The hold is timed with a
+// one-shot timer since BLE pads send no reports while nothing changes.
+#define OSD_HOLD_MS 1000
+static TimerHandle_t osd_hold_timer = NULL;
+static const void *osd_hold_owner = NULL;   // pad that currently runs the hold
+
+static void osd_hold_cb(__attribute__((unused)) TimerHandle_t t) {
+  menu_notify(osd_is_visible() ? MENU_EVENT_HIDE : MENU_EVENT_SHOW);
+}
+
+static void osd_hold_reset(void) {
+  osd_hold_owner = NULL;
+  if(osd_hold_timer) xTimerStop(osd_hold_timer, 0);
+}
+
+static void osd_hold_update(const void *owner, bool held) {
+  if(!osd_hold_timer)
+    osd_hold_timer = xTimerCreate("osdhold", pdMS_TO_TICKS(OSD_HOLD_MS), pdFALSE, NULL, osd_hold_cb);
+  if(!osd_hold_timer) return;
+  if(held) {
+    if(!osd_hold_owner) {
+      osd_hold_owner = owner;
+      xTimerStart(osd_hold_timer, 0);
+    }
+  } else if(osd_hold_owner == owner) {
+    osd_hold_owner = NULL;
+    xTimerStop(osd_hold_timer, 0);
+  }
+}
+
 void joystick_parse(const hid_report_t *report, struct hid_joystick_state_S *state,
 		    const unsigned char *buffer, __attribute__((unused)) int nbytes) {
   //  usb_debugf("joystick: %d %02x %02x %02x %02x", nbytes,
@@ -392,30 +434,32 @@ void joystick_parse(const hid_report_t *report, struct hid_joystick_state_S *sta
 			report->joystick_mouse.axis[i].size, is_signed);
   }
 
-  // ... and four action buttons (buttons 12-15: e.g. Triangle/Circle/Cross/Square on DS3)
+  // Layout: Xbox style pads (BLE Xbox) have a hat with a non-zero minimum.
+  // Their buttons are numbered A=0 B=1 X=3 Y=4 LB=6 RB=7 View=10 Menu=11
+  // LS=13 RS=14, so buttons 4-7 are NOT a D-pad there and 12-15 are not
+  // the face buttons. Everything else keeps the DS3 style layout below.
+  const bool xbox_layout = report->joystick_mouse.hat.size &&
+                           report->joystick_mouse.hat.logical.min > 0;
   unsigned char joy = 0;
-  for(int i=12;i<16;i++)
-    if(report->joystick_mouse.button[i].bitmask &&
-       buffer[report->joystick_mouse.button[i].byte_offset] & 
-       report->joystick_mouse.button[i].bitmask)
-      joy |= (0x10<<(i-12));
-  // fall back to buttons 0-3 if no action buttons were parsed (simpler controllers)
-  if(!joy)
+  if(xbox_layout) {
+    static const uint8_t xbox_face[4] = { 0, 1, 3, 4 };  // A B X Y
     for(int i=0;i<4;i++)
-      if(report->joystick_mouse.button[i].bitmask &&
-         buffer[report->joystick_mouse.button[i].byte_offset] & 
-         report->joystick_mouse.button[i].bitmask)
-        joy |= (0x10<<i);
+      if(joy_btn(report, buffer, xbox_face[i])) joy |= (0x10<<i);
+  } else {
+    // ... four action buttons (buttons 12-15: e.g. Triangle/Circle/Cross/Square on DS3)
+    for(int i=12;i<16;i++)
+      if(joy_btn(report, buffer, i)) joy |= (0x10<<(i-12));
+    // fall back to buttons 0-3 if no action buttons were parsed (simpler controllers)
+    if(!joy)
+      for(int i=0;i<4;i++)
+        if(joy_btn(report, buffer, i)) joy |= (0x10<<i);
 
-  // ... D-pad buttons (4-7) drive directions: up, right, down, left
-  // (common on DS3/Sixaxis; on Xbox these are shoulder/trigger buttons so they
-  //  only fire when physically pressed, not from dpad)
-  static const uint8_t dpad_joy[4] = { 0x08, 0x01, 0x04, 0x02 }; // up, right, down, left
-  for(int i=0;i<4;i++)
-    if(report->joystick_mouse.button[i+4].bitmask &&
-       buffer[report->joystick_mouse.button[i+4].byte_offset] &
-       report->joystick_mouse.button[i+4].bitmask)
-      joy |= dpad_joy[i];
+    // ... D-pad buttons (4-7) drive directions: up, right, down, left
+    // (common on DS3/Sixaxis)
+    static const uint8_t dpad_joy[4] = { 0x08, 0x01, 0x04, 0x02 }; // up, right, down, left
+    for(int i=0;i<4;i++)
+      if(joy_btn(report, buffer, i+4)) joy |= dpad_joy[i];
+  }
 
   // HAT switch → directions (e.g. Xbox BLE dpad)
   // When hat_min > 0, the minimum value is center/neutral (Xbox-style: min=1=neutral, 2-8=directions).
@@ -450,22 +494,36 @@ void joystick_parse(const hid_report_t *report, struct hid_joystick_state_S *sta
     }
   }
 
-  // OSD toggle button: prefer btn[11] (Menu/≡ on Xbox BLE: order is LS,RS,View,Menu)
-  // fall back to btn[9] (Options on PS4/PS5 BLE: order is Share,Options,L3,R3)
-  // then btn[0] for simple controllers.
-  int sel_idx = report->joystick_mouse.button[11].bitmask ? 11 :
-                report->joystick_mouse.button[9].bitmask  ? 9 :
-                report->joystick_mouse.button[8].bitmask  ? 8 : 0;
+  { // log which parsed button numbers are pressed (pad button table)
+    static uint16_t dbg_last = 0;
+    uint16_t m = 0;
+    for(int i=0;i<16;i++)
+      if(joy_btn(report, buffer, i)) m |= 1<<i;
+    if(m != dbg_last) {
+      dbg_last = m;
+      usb_debugf("JOYBTN: mask %04x", m);
+    }
+  }
 
-  // ... and eight extra buttons (8-11: L2/R2/L1/R1); skip the sel button so it
-  // isn't forwarded to the core as a game button press
+  // Extra buttons as the cores read them: bit0 = L, bit1 = R, bit2 = Select,
+  // bit3 = Start. No pad button is ever swallowed: what the pad sends as
+  // Select and Start reaches the core, the OSD is opened by holding them.
   unsigned char btn_extra = 0;
-  for(int i=8;i<12;i++)
-    if(i != sel_idx &&
-       report->joystick_mouse.button[i].bitmask &&
-       buffer[report->joystick_mouse.button[i].byte_offset] & 
-      report->joystick_mouse.button[i].bitmask) 
-      btn_extra |= (1<<(i-8));
+  int sel_idx = -1;   // optional extra OSD toggle button (Home/Guide where the pad has one)
+  if(xbox_layout) {
+    if(joy_btn(report, buffer, 6))  btn_extra |= 1;   // LB -> L
+    if(joy_btn(report, buffer, 7))  btn_extra |= 2;   // RB -> R
+    if(joy_btn(report, buffer, 10)) btn_extra |= 4;   // View -> Select
+    if(joy_btn(report, buffer, 11)) btn_extra |= 8;   // Menu -> Start
+    if(report->joystick_mouse.button[12].bitmask) sel_idx = 12;  // Xbox/Guide button
+  } else {
+    // DS3 style: buttons 8-11 are forwarded as they are. PS4/PS5 BLE Options
+    // (button 9) still toggles the OSD, but is forwarded as well.
+    for(int i=8;i<12;i++)
+      if(joy_btn(report, buffer, i)) btn_extra |= (1<<(i-8));
+    sel_idx = report->joystick_mouse.button[9].bitmask  ? 9 :
+              report->joystick_mouse.button[8].bitmask  ? 8 : -1;
+  }
 
   // Map axis to digital directions, scaled to logical range (supports 8-bit and 16-bit axes)
   int ax_max = report->joystick_mouse.axis[0].logical.max;
@@ -487,15 +545,30 @@ void joystick_parse(const hid_report_t *report, struct hid_joystick_state_S *sta
   uint8_t ax = (ax_max > 255) ? (uint8_t)((ax_raw * 255 + ax_max / 2) / ax_max) : (uint8_t)ax_raw;
   uint8_t ay = (ay_max > 255) ? (uint8_t)((ay_raw * 255 + ay_max / 2) / ay_max) : (uint8_t)ay_raw;
 
-  unsigned char sel_btn = (report->joystick_mouse.button[sel_idx].bitmask &&
-    (buffer[report->joystick_mouse.button[sel_idx].byte_offset] &
-     report->joystick_mouse.button[sel_idx].bitmask)) ? 1 : 0;
+  unsigned char sel_btn = (sel_idx >= 0 && joy_btn(report, buffer, sel_idx)) ? 1 : 0;
   if(sel_btn && !state->last_select)
     menu_notify(osd_is_visible() ? MENU_EVENT_HIDE : MENU_EVENT_SHOW);
   state->last_select = sel_btn;
 
+  // Select+Start held with nothing else pressed (L+R+Select+Start is the soft
+  // reset of SNES games and must not open the menu)
+  osd_hold_update(state, (btn_extra == 0x0c) && (joy == 0));
+
   // When OSD is open, route gamepad inputs to menu navigation
   if(osd_is_visible()) {
+    if(!state->osd_neutral) {
+      // release everything in the core so no button stays stuck while the menu is open
+      state->osd_neutral = 1;
+      mcu_hw_spi_begin();
+      mcu_hw_spi_tx_u08(SPI_TARGET_HID);
+      mcu_hw_spi_tx_u08(SPI_HID_JOYSTICK);
+      mcu_hw_spi_tx_u08(state->js_index);
+      mcu_hw_spi_tx_u08(0);
+      mcu_hw_spi_tx_u08(ax);
+      mcu_hw_spi_tx_u08(ay);
+      mcu_hw_spi_tx_u08(0);
+      mcu_hw_spi_end();
+    }
     unsigned char newly_pressed = joy & ~state->last_state;
     if(newly_pressed & 0x08) menu_notify(MENU_EVENT_UP);
     if(newly_pressed & 0x04) menu_notify(MENU_EVENT_DOWN);
@@ -509,6 +582,7 @@ void joystick_parse(const hid_report_t *report, struct hid_joystick_state_S *sta
     state->last_state_btn_extra = btn_extra;
     return;
   }
+  state->osd_neutral = 0;
 
   if((joy != state->last_state) || 
      (ax != state->last_state_x) || 
