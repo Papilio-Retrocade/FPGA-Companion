@@ -349,6 +349,31 @@ static void config_xml_menu_attribute(char *name, char *value) {
     debugf("WARNING: Unused menu attribute '%s'", name);    
 }
 
+/* auto save selectors: look through the menu tree for <fileselector auto="src" size="n"> */
+static config_fsel_t *config_find_auto_fsel(config_menu_t *menu, int src, int dst) {
+  if(!menu || !menu->entries) return NULL;
+  for(config_menu_entry_t *e = menu->entries; e->type != CONFIG_MENU_ENTRY_UNKNOWN; e++) {
+    if(e->type == CONFIG_MENU_ENTRY_MENU) {
+      config_fsel_t *r = config_find_auto_fsel(e->menu, src, dst);
+      if(r) return r;
+    } else if(e->type == CONFIG_MENU_ENTRY_FILESELECTOR && e->fsel && e->fsel->auto_src >= 0 &&
+              (src < 0 || e->fsel->auto_src == src) && (dst < 0 || e->fsel->index == dst))
+      return e->fsel;
+  }
+  return NULL;
+}
+
+int config_auto_sav_for(int src, unsigned long *size) {
+  config_fsel_t *f = cfg ? config_find_auto_fsel(cfg->menu, src, -1) : NULL;
+  if(!f || !f->auto_size) return -1;
+  if(size) *size = f->auto_size;
+  return f->index;
+}
+
+int config_is_auto_sav_drive(int drive) {
+  return cfg && config_find_auto_fsel(cfg->menu, -1, drive) != NULL;
+}
+
 static void config_dump_fileselector(config_fsel_t *fs);
 static void config_dump_button(config_button_t *btn);
 static void config_dump_list(config_list_t *ls);
@@ -391,6 +416,8 @@ static void config_xml_new_fileselector(config_menu_t *menu) {
   fsel->action = NULL;
   fsel->none_str = NULL;
   fsel->dir = NULL;
+  fsel->auto_src = -1;
+  fsel->auto_size = 0;
 
   config_menu_entry_t *me = config_xml_new_menu_entry(menu);
   me->type = CONFIG_MENU_ENTRY_FILESELECTOR;
@@ -431,6 +458,10 @@ static void config_xml_fsel_attribute(char *name, char *value) {
       me->fsel->def = strdup(value);
     else if(me->fsel && strcasecmp(name, "dir") == 0 && !me->fsel->dir)
       me->fsel->dir = strdup(value);
+    else if(me->fsel && strcasecmp(name, "auto") == 0)
+      me->fsel->auto_src = atoi(value);
+    else if(me->fsel && strcasecmp(name, "size") == 0)
+      me->fsel->auto_size = strtoul(value, NULL, 0);
     else if(strcasecmp(name, "action") == 0)
       me->fsel->action = config_get_action(value);
     

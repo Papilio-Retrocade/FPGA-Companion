@@ -58,6 +58,9 @@ typedef struct config_fsel_S {
   config_action_t *action;
   char *none_str;   // text of the "no disk" entry, NULL = "No Disk" (set for image selectors)
   char *dir;        // folder to open first, e.g. "/roms/pce"; the card root if it is missing
+  int auto_src;     // auto="N": this selector follows the image on drive N: <its name>.sav in the same folder is
+                    // created (zero filled, `size` bytes) if it is missing and mounted here; -1 = normal selector
+  unsigned long auto_size;
 } config_fsel_t;
 
 // <image> entry: a rom/memory image that is streamed into the core
@@ -124,6 +127,10 @@ typedef struct {
 
 // the global config
 extern config_t *cfg;
+
+// auto save selectors (see config_fsel_t.auto_src): the drive that follows drive `src` (or -1), and its file size
+int config_auto_sav_for(int src, unsigned long *size);
+int config_is_auto_sav_drive(int drive);
 
 void config_init(void);
 config_action_t *config_get_action(const char *);

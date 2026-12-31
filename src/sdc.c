@@ -728,7 +728,7 @@ static int sdc_rom_image_open(int image, char *name) {
   return ok ? 0 : -1;
 }
 
-int sdc_image_open(int drive, char *name) {
+static int sdc_image_open_one(int drive, char *name) {
   if(drive < 0 || drive >= SDC_SLOTS) return -1;
   if(drive >= MAX_DRIVES) return sdc_rom_image_open(drive-MAX_DRIVES, name);
 
@@ -831,6 +831,72 @@ int sdc_image_open(int drive, char *name) {
   sdc_image_inserted(drive, obj_size, ext);
   
   return 0;
+}
+
+// ---- automatic save file ------------------------------------------------------------------------------------------
+// A core's xml can say <fileselector index="1" ext="sav" auto="0" size="131072"/>: the file on drive 1 then follows
+// the image on drive 0. Whenever drive 0 gets an image, "<same name without extension>.sav" in the same folder is
+// mounted on drive 1; if it does not exist it is created first, zero filled to `size` bytes. The core writes the
+// sectors itself (the image is only used to find them), so the file only has to exist at full size.
+static void sdc_auto_sav_mount(int src, int dst, unsigned long size) {
+  const char *rom = image_name[src];
+  if(!rom || !cwd[src]) { sdc_image_open_one(dst, NULL); return; }
+
+  const char *dot = strrchr(rom, '.');
+  size_t base = dot ? (size_t)(dot - rom) : strlen(rom);
+  char savname[base + 5];
+  memcpy(savname, rom, base);
+  strcpy(savname + base, ".sav");
+
+  char path[strlen(cwd[src]) + strlen(savname) + 2];
+  strcpy(path, cwd[src]);
+  strcat(path, "/");
+  strcat(path, savname);
+
+  sdc_lock();
+  FILINFO fno;
+  bool ok = true;
+  if(f_stat(path, &fno) != FR_OK) {
+    sdc_debugf("auto save: creating %s (%lu bytes)", path, size);
+    static const unsigned char zero[512];
+    FIL f;
+    if(f_open(&f, path, FA_CREATE_NEW | FA_WRITE) != FR_OK) ok = false;
+    else {
+      for(unsigned long done = 0; ok && done < size; done += 512) {
+        UINT bw = 0;
+        if(f_write(&f, zero, 512, &bw) != FR_OK || bw != 512) ok = false;
+      }
+      if(f_close(&f) != FR_OK) ok = false;
+      if(!ok) f_unlink(path);
+    }
+  } else if(fno.fsize < size) {
+    sdc_debugf("auto save: %s is only %lu bytes, mounting as it is", path, (unsigned long)fno.fsize);
+  }
+  sdc_unlock();
+
+  if(!ok) {
+    sdc_debugf("auto save: could not create %s", path);
+    sdc_image_open_one(dst, NULL);
+    return;
+  }
+
+  // the save lives in the cartridge's folder
+  if(cwd[dst]) free(cwd[dst]);
+  cwd[dst] = strdup(cwd[src]);
+  sdc_debugf("auto save: drive %d follows drive %d: %s", dst, src, savname);
+  sdc_image_open_one(dst, savname);
+}
+
+int sdc_image_open(int drive, char *name) {
+  int r = sdc_image_open_one(drive, name);
+
+  unsigned long size = 0;
+  int dst = (drive >= 0 && drive < MAX_DRIVES) ? config_auto_sav_for(drive, &size) : -1;
+  if(dst >= 0 && dst < MAX_DRIVES && dst != drive) {
+    if(r != 0 || !name) sdc_image_open_one(dst, NULL);   // no cartridge: no save either
+    else                sdc_auto_sav_mount(drive, dst, size);
+  }
+  return r;
 }
 
 sdc_dir_t *sdc_readdir(int drive, char *name, const char *ext) {
@@ -992,6 +1058,8 @@ int sdc_mount_defaults(void) {
 
   // try to mount (default) images, drives first, then the rom images
   for(int drive=0;drive<SDC_SLOTS;drive++) {
+    // an auto save follows its cartridge: mounted when the cartridge is, never from the ini file
+    if(drive < MAX_DRIVES && config_is_auto_sav_drive(drive)) continue;
     char *name = sdc_get_image_name(drive);
     sdc_debugf("Processing %s %d: %s", (drive<MAX_DRIVES)?"drive":"image",
 	       (drive<MAX_DRIVES)?drive:(drive-MAX_DRIVES), name?name:"<no image>");
