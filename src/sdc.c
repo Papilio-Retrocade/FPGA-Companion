@@ -838,13 +838,14 @@ static int sdc_image_open_one(int drive, char *name) {
 // the image on drive 0. Whenever drive 0 gets an image, "<same name without extension>.sav" in the same folder is
 // mounted on drive 1; if it does not exist it is created first, zero filled to `size` bytes. The core writes the
 // sectors itself (the image is only used to find them), so the file only has to exist at full size.
-static void sdc_auto_sav_mount(int src, int dst, unsigned long size) {
-  const char *rom = image_name[src];
-  if(!rom || !cwd[src]) { sdc_image_open_one(dst, NULL); return; }
+// Creating the file must happen before the cartridge is mounted: while the core is reading the cartridge sectors
+// the card is busy and the final flush of a 128 KB write fails with a disk error.
+static bool sdc_auto_sav_create(int src, const char *rom, unsigned long size, char **savname_out) {
+  if(!rom || !cwd[src]) return false;
 
   const char *dot = strrchr(rom, '.');
   size_t base = dot ? (size_t)(dot - rom) : strlen(rom);
-  char savname[base + 5];
+  char *savname = malloc(base + 5);
   memcpy(savname, rom, base);
   strcpy(savname + base, ".sav");
 
@@ -858,44 +859,66 @@ static void sdc_auto_sav_mount(int src, int dst, unsigned long size) {
   bool ok = true;
   if(f_stat(path, &fno) != FR_OK) {
     sdc_debugf("auto save: creating %s (%lu bytes)", path, size);
-    static const unsigned char zero[512];
+    unsigned char *zero = calloc(1, 4096);   // heap: the SD driver cannot DMA from flash-mapped rodata
+    if(!zero) ok = false;
     FIL f;
-    if(f_open(&f, path, FA_CREATE_NEW | FA_WRITE) != FR_OK) ok = false;
+    FRESULT fr = ok ? f_open(&f, path, FA_CREATE_NEW | FA_WRITE) : FR_NOT_ENOUGH_CORE;
+    if(fr != FR_OK) { sdc_debugf("auto save: f_open error %d", (int)fr); ok = false; }
     else {
-      for(unsigned long done = 0; ok && done < size; done += 512) {
+      for(unsigned long done = 0; ok && done < size; done += 4096) {
         UINT bw = 0;
-        if(f_write(&f, zero, 512, &bw) != FR_OK || bw != 512) ok = false;
+        UINT n = (size - done < 4096) ? (UINT)(size - done) : 4096u;
+        fr = f_write(&f, zero, n, &bw);
+        if(fr != FR_OK || bw != n) { sdc_debugf("auto save: f_write error %d at %lu", (int)fr, done); ok = false; }
       }
-      if(f_close(&f) != FR_OK) ok = false;
+      fr = f_close(&f);
+      if(fr != FR_OK) {
+        // f_close can report a disk error from the final CTRL_SYNC although everything is written (the same
+        // happens, unnoticed, on ROM upload): trust the directory entry
+        FILINFO chk;
+        if(ok && f_stat(path, &chk) == FR_OK && chk.fsize == size) sdc_debugf("auto save: f_close error %d ignored, file complete", (int)fr);
+        else { sdc_debugf("auto save: f_close error %d", (int)fr); ok = false; }
+      }
       if(!ok) f_unlink(path);
     }
+    free(zero);
   } else if(fno.fsize < size) {
     sdc_debugf("auto save: %s is only %lu bytes, mounting as it is", path, (unsigned long)fno.fsize);
   }
   sdc_unlock();
 
-  if(!ok) {
-    sdc_debugf("auto save: could not create %s", path);
-    sdc_image_open_one(dst, NULL);
-    return;
-  }
-
-  // the save lives in the cartridge's folder
-  if(cwd[dst]) free(cwd[dst]);
-  cwd[dst] = strdup(cwd[src]);
-  sdc_debugf("auto save: drive %d follows drive %d: %s", dst, src, savname);
-  sdc_image_open_one(dst, savname);
+  if(!ok) { free(savname); return false; }
+  *savname_out = savname;
+  return true;
 }
 
 int sdc_image_open(int drive, char *name) {
-  int r = sdc_image_open_one(drive, name);
-
   unsigned long size = 0;
   int dst = (drive >= 0 && drive < MAX_DRIVES) ? config_auto_sav_for(drive, &size) : -1;
-  if(dst >= 0 && dst < MAX_DRIVES && dst != drive) {
-    if(r != 0 || !name) sdc_image_open_one(dst, NULL);   // no cartridge: no save either
-    else                sdc_auto_sav_mount(drive, dst, size);
+  bool auto_sav = (dst >= 0 && dst < MAX_DRIVES && dst != drive);
+
+  char *savname = NULL;
+  bool have_sav = false;
+  if(auto_sav && name) {
+    char *keep = strdup(name);                    // name may point at the image name freed by the eject
+    sdc_image_open_one(drive, NULL);              // card quiet while the file is created
+    have_sav = sdc_auto_sav_create(drive, keep, size, &savname);
+    free(keep);
+    if(!have_sav) sdc_debugf("auto save: could not create the save file");
   }
+
+  int r = sdc_image_open_one(drive, name);
+
+  if(auto_sav) {
+    if(r != 0 || !name || !have_sav) sdc_image_open_one(dst, NULL);   // no cartridge or no file: no save
+    else {
+      if(cwd[dst]) free(cwd[dst]);
+      cwd[dst] = strdup(cwd[drive]);
+      sdc_debugf("auto save: drive %d follows drive %d: %s", dst, drive, savname);
+      sdc_image_open_one(dst, savname);
+    }
+  }
+  free(savname);
   return r;
 }
 
