@@ -440,11 +440,21 @@ void joystick_parse(const hid_report_t *report, struct hid_joystick_state_S *sta
   // the face buttons. Everything else keeps the DS3 style layout below.
   const bool xbox_layout = report->joystick_mouse.hat.size &&
                            report->joystick_mouse.hat.logical.min > 0;
+  // PS4/PS5 style pads (DualShock 4, DualSense, over Bluetooth): hat starting at 0 and
+  // 14-15 buttons, so button 13 exists but 15 does not (a DS3 reports 16+). Button order:
+  // Square=0 Cross=1 Circle=2 Triangle=3 L1=4 R1=5 L2=6 R2=7 Share=8 Options=9
+  // L3=10 R3=11 PS=12 Touchpad=13. From the documented descriptor, not yet tested
+  // on a real pad.
+  const bool ps_layout = !xbox_layout && report->joystick_mouse.hat.size &&
+                         report->joystick_mouse.button[13].bitmask &&
+                         !report->joystick_mouse.button[15].bitmask;
   unsigned char joy = 0;
-  if(xbox_layout) {
+  if(xbox_layout || ps_layout) {
     static const uint8_t xbox_face[4] = { 0, 1, 3, 4 };  // A B X Y
+    static const uint8_t ps_face[4]   = { 1, 2, 0, 3 };  // Cross Circle Square Triangle
+    const uint8_t *face = xbox_layout ? xbox_face : ps_face;
     for(int i=0;i<4;i++)
-      if(joy_btn(report, buffer, xbox_face[i])) joy |= (0x10<<i);
+      if(joy_btn(report, buffer, face[i])) joy |= (0x10<<i);
   } else {
     // ... four action buttons (buttons 12-15: e.g. Triangle/Circle/Cross/Square on DS3)
     for(int i=12;i<16;i++)
@@ -501,7 +511,7 @@ void joystick_parse(const hid_report_t *report, struct hid_joystick_state_S *sta
       if(joy_btn(report, buffer, i)) m |= 1<<i;
     if(m != dbg_last) {
       dbg_last = m;
-      usb_debugf("JOYBTN: mask %04x", m);
+      usb_debugf("JOYBTN: mask %04x layout %s", m, xbox_layout ? "xbox" : ps_layout ? "ps" : "other");
     }
   }
 
@@ -516,6 +526,12 @@ void joystick_parse(const hid_report_t *report, struct hid_joystick_state_S *sta
     if(joy_btn(report, buffer, 10)) btn_extra |= 4;   // View -> Select
     if(joy_btn(report, buffer, 11)) btn_extra |= 8;   // Menu -> Start
     if(report->joystick_mouse.button[12].bitmask) sel_idx = 12;  // Xbox/Guide button
+  } else if(ps_layout) {
+    if(joy_btn(report, buffer, 4))  btn_extra |= 1;   // L1 -> L
+    if(joy_btn(report, buffer, 5))  btn_extra |= 2;   // R1 -> R
+    if(joy_btn(report, buffer, 8))  btn_extra |= 4;   // Share -> Select
+    if(joy_btn(report, buffer, 9))  btn_extra |= 8;   // Options -> Start
+    sel_idx = 12;                                     // PS button toggles the menu
   } else {
     // DS3 style: buttons 8-11 are forwarded as they are. PS4/PS5 BLE Options
     // (button 9) still toggles the OSD, but is forwarded as well.
